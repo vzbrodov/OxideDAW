@@ -1,6 +1,8 @@
 //! Native pattern workspace. File I/O, decoding and edits stay on the UI thread.
 mod arranger;
+mod clip_preview;
 mod instrument;
+mod playlist;
 mod recovery;
 mod session;
 mod skin;
@@ -11,7 +13,8 @@ mod widgets;
 
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
 use oxide_audio::export::WavEncoding;
-use oxide_audio::playback::{Playback, PlaybackCommand};
+use oxide_audio::playback::{Playback, PlaybackCommand, PlaylistStart};
+use oxide_audio::playlist::PlaylistAudio;
 use oxide_core::{
     edit::EditCommand,
     project::ProjectResult,
@@ -72,8 +75,13 @@ struct Workspace {
     playback: Option<Playback>,
     playing: bool,
     arrangement_mode: bool,
+    pattern_open: bool,
+    playlist_open: bool,
+    playlist: playlist::PlaylistView,
     selected_bar: usize,
     playback_bars: Vec<PlaybackBar>,
+    playback_clips: Vec<oxide_core::project::AudioClip>,
+    playback_bpm: f64,
     selected_pattern: Option<u64>,
     pattern_dialog: Option<instrument::PatternDialog>,
     pattern_search: String,
@@ -106,6 +114,7 @@ struct Workspace {
 impl Workspace {
     fn new(session: Session, ctx: &egui::Context) -> Result<Self, image::ImageError> {
         let bpm = session.editor.project().bpm;
+        let has_clips = !session.editor.project().audio_clips.is_empty();
         let volume = session.editor.project().master_volume;
         let folder = session.media_base.display().to_string();
         let velocity = session.editor.project().pattern.get(0, 0).unwrap_or(0);
@@ -120,9 +129,14 @@ impl Workspace {
             peaks: std::array::from_fn(|_| Vec::new()),
             playback: None,
             playing: false,
-            arrangement_mode: false,
+            arrangement_mode: has_clips,
+            pattern_open: true,
+            playlist_open: true,
+            playlist: playlist::PlaylistView::default(),
             selected_bar: 0,
             playback_bars: Vec::new(),
+            playback_clips: Vec::new(),
+            playback_bpm: bpm,
             selected_pattern: None,
             pattern_dialog: None,
             pattern_search: String::new(),
@@ -243,12 +257,14 @@ impl Workspace {
         let project = self.session.editor.project();
         if self.arrangement_mode
             && self.playback.is_some()
-            && project.playback_bars().as_ref().ok() != Some(&self.playback_bars)
+            && (project.playback_bars().as_ref().ok() != Some(&self.playback_bars)
+                || project.audio_clips != self.playback_clips
+                || (!project.audio_clips.is_empty() && project.bpm != self.playback_bpm))
         {
             self.playback = None;
             self.playing = false;
             self.notice(
-                "Arrangement changed. Press Play to hear the updated arrangement.",
+                "Playlist changed. Press Play to hear the updated arrangement.",
                 false,
             );
             return;
@@ -291,7 +307,7 @@ impl Workspace {
         self.preview = None;
         self.preview_until = None;
         let playing_notice = if self.arrangement_mode {
-            "Playing arrangement. Space pauses; stop returns to the first bar."
+            "Playing Playlist. Space pauses; stop returns to the first bar."
         } else {
             "Playing selected pattern. Space pauses; stop returns to the first step."
         };
@@ -318,14 +334,15 @@ impl Workspace {
             );
             return;
         }
-        if self.samples.iter().all(Option::is_none) {
+        let project = self.session.editor.project();
+        let has_clips = self.arrangement_mode && !project.audio_clips.is_empty();
+        if self.samples.iter().all(Option::is_none) && !has_clips {
             self.notice(
                 "Select a channel, then choose an audio file in the browser.",
                 true,
             );
             return;
         }
-        let project = self.session.editor.project();
         let samples = std::array::from_fn(|i| {
             self.samples[i].clone().unwrap_or_else(|| AudioSample {
                 samples: vec![0.0],
@@ -344,10 +361,29 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        match Playback::start_arrangement(
+        let playlist = if has_clips {
+            match PlaylistAudio::load(project, &self.session.media_base) {
+                Ok(audio) => audio,
+                Err(error) => {
+                    self.notice(error.to_string(), true);
+                    return;
+                }
+            }
+        } else {
+            PlaylistAudio::default()
+        };
+        match Playback::start_playlist(
             samples,
             self.transport_pattern().clone(),
             bars.clone(),
+            PlaylistStart {
+                audio: playlist,
+                step: if self.arrangement_mode {
+                    self.playlist.cursor_step
+                } else {
+                    0
+                },
+            },
             project.bpm,
             None,
             project.master_volume,
@@ -355,6 +391,8 @@ impl Workspace {
             Ok(playback) => {
                 self.playback = Some(playback);
                 self.playback_bars = bars;
+                self.playback_clips.clone_from(&project.audio_clips);
+                self.playback_bpm = project.bpm;
                 self.playing = true;
                 self.notice(playing_notice, false);
             }
@@ -363,6 +401,9 @@ impl Workspace {
     }
 
     fn stop(&mut self) {
+        if self.arrangement_mode {
+            self.playlist.cursor_step = 0;
+        }
         self.preview = None;
         self.preview_until = None;
         let had_stream = self.playback.is_some();
@@ -696,30 +737,20 @@ impl eframe::App for Workspace {
             .recovery
             .as_ref()
             .is_some_and(|recovery| recovery.candidate.is_some());
-        if let Some(path) = ctx
-            .input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-            .filter(|_| !recovery_pending)
-        {
-            self.assign(&path);
-        }
         self.transport(ctx);
         self.status_bar(ctx);
         if self.browser_visible {
             self.browser(ctx);
         }
         self.master(ctx);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACK).inner_margin(14))
+        let editor_bounds = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BACK).inner_margin(10))
             .show(ctx, |ui| {
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(650.0);
-                        self.sequence_view(ui);
-                        self.sampler(ui);
-                        self.rack(ui);
-                    });
-            });
+                self.editor_tabs(ui);
+                ui.available_rect_before_wrap()
+            })
+            .inner;
+        self.show_editors(ctx, editor_bounds, !recovery_pending);
         if self.save_requested {
             self.save_requested = false;
             self.save(ctx, false);

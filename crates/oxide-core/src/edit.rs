@@ -1,6 +1,6 @@
 //! Shared control-thread editing API. One successful batch is one undo action.
 use crate::{
-    project::{NamedPattern, ProjectResult},
+    project::{AudioClip, NamedPattern, ProjectResult},
     sequencer::{ArrangementBar, Pattern},
     Project,
 };
@@ -60,6 +60,24 @@ pub enum EditCommand {
     },
     RemovePatternAndKeepBars {
         pattern_id: u64,
+    },
+    AddAudioClip {
+        clip: AudioClip,
+    },
+    MoveAudioClip {
+        clip_id: u64,
+        lane: usize,
+        start_step: usize,
+    },
+    RemoveAudioClip {
+        clip_id: u64,
+    },
+    SetAudioClipStretch {
+        clip_id: u64,
+        stretch: f64,
+    },
+    SetAudioLaneCount {
+        lanes: usize,
     },
 }
 
@@ -183,6 +201,26 @@ impl ProjectEditor {
                         candidate.to_json()?;
                     }
                 }
+                EditCommand::AddAudioClip { clip } => candidate.audio_clips.push(clip.clone()),
+                EditCommand::MoveAudioClip {
+                    clip_id,
+                    lane,
+                    start_step,
+                } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    let clip = &mut candidate.audio_clips[index];
+                    clip.lane = *lane;
+                    clip.start_step = *start_step;
+                }
+                EditCommand::RemoveAudioClip { clip_id } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    candidate.audio_clips.remove(index);
+                }
+                EditCommand::SetAudioClipStretch { clip_id, stretch } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    candidate.audio_clips[index].stretch = *stretch;
+                }
+                EditCommand::SetAudioLaneCount { lanes } => candidate.audio_lanes = *lanes,
             }
             candidate.validate()?;
         }
@@ -231,6 +269,14 @@ fn pattern_index(project: &Project, id: u64) -> ProjectResult<usize> {
         .iter()
         .position(|pattern| pattern.id == id)
         .ok_or_else(|| format!("Unknown pattern ID: {id}").into())
+}
+
+fn clip_index(project: &Project, id: u64) -> ProjectResult<usize> {
+    project
+        .audio_clips
+        .iter()
+        .position(|clip| clip.id == id)
+        .ok_or_else(|| format!("Unknown audio clip ID: {id}").into())
 }
 
 #[cfg(test)]

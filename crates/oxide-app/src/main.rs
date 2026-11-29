@@ -2,10 +2,12 @@
 mod controls;
 mod editor;
 mod project_pack;
-use oxide_audio::export::{export_project_as, WavEncoding};
-use oxide_audio::playback::{output_devices, Playback};
+use oxide_audio::export::{export_playlist_as, WavEncoding};
+use oxide_audio::playback::{output_devices, Playback, PlaylistStart};
+use oxide_audio::playlist::PlaylistAudio;
 use oxide_core::{
-    sequencer::{sequence_step_count, Pattern, TRACKS},
+    sequencer::{Pattern, TRACKS},
+    storage::parent_directory,
     Project,
 };
 use oxide_dsp::sample::AudioSample;
@@ -161,6 +163,21 @@ fn run() -> Result<()> {
             for pattern in &project.patterns {
                 println!("Pattern {}: {}", pattern.id, pattern.name);
             }
+            for clip in &project.audio_clips {
+                let media = parent_directory(path).join(&clip.sample);
+                let status = if media.is_file() {
+                    "available"
+                } else {
+                    "missing"
+                };
+                println!(
+                    "Audio clip {}: lane {}, step {} — {} ({status})",
+                    clip.id,
+                    clip.lane + 1,
+                    clip.start_step,
+                    media.display()
+                );
+            }
         }
         Some("project-play") if (2..=4).contains(&args.len()) => {
             let path = Path::new(&args[1]);
@@ -182,15 +199,24 @@ fn run() -> Result<()> {
             } else {
                 Vec::new()
             };
-            let last_step = sequence_step_count(&arrangement) - 1;
-            let playback = Playback::start_arrangement(
+            let playlist = if arrangement_mode {
+                PlaylistAudio::load(&project, parent_directory(path))?
+            } else {
+                PlaylistAudio::default()
+            };
+            let playback = Playback::start_playlist(
                 samples,
                 project.pattern,
                 arrangement,
+                PlaylistStart {
+                    audio: playlist,
+                    step: 0,
+                },
                 project.bpm,
                 device,
                 project.master_volume,
             )?;
+            let last_step = playback.step_count() - 1;
             println!(
                 "Playing {} at {} BPM. Controls: play, pause, stop, bpm N, seek 0..{last_step}; Enter quits.",
                 project.name, project.bpm
@@ -212,8 +238,14 @@ fn run() -> Result<()> {
             let destination = Path::new(&args[2]);
             let project = Project::load(path)?;
             let samples = load_project_samples(&project, path, true)?;
-            export_project_as(&project, samples, destination, encoding)
-                .map_err(|error| format!("Cannot export {}: {error}", destination.display()))?;
+            export_playlist_as(
+                &project,
+                samples,
+                parent_directory(path),
+                destination,
+                encoding,
+            )
+            .map_err(|error| format!("Cannot export {}: {error}", destination.display()))?;
             println!("Exported {}", destination.display());
         }
         Some("project-edit") if args.len() == 2 => editor::run(Path::new(&args[1]))?,

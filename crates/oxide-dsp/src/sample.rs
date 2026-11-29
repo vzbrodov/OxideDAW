@@ -15,6 +15,28 @@ pub struct AudioSample {
 }
 
 impl AudioSample {
+    /// Read a fractional frame from a validated mono or stereo sample.
+    pub fn frame_at(&self, position: f64) -> [f32; 2] {
+        let frames = self.samples.len() / self.channels;
+        let index = position as usize;
+        if index >= frames {
+            return [0.0; 2];
+        }
+        let next = (index + 1).min(frames - 1);
+        let fraction = (position - index as f64) as f32;
+        std::array::from_fn(|channel| {
+            let channel = channel.min(self.channels - 1);
+            let a = self.samples[index * self.channels + channel];
+            let b = self.samples[next * self.channels + channel];
+            let value = a + (b - a) * fraction;
+            if value.is_finite() {
+                value
+            } else {
+                0.0
+            }
+        })
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.samples.is_empty()
             || self.sample_rate == 0
@@ -27,6 +49,10 @@ impl AudioSample {
     }
 
     pub fn load(path: &Path) -> SampleResult<Self> {
+        Self::load_with_limit(path, usize::MAX)
+    }
+
+    pub fn load_with_limit(path: &Path, max_samples: usize) -> SampleResult<Self> {
         let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(|s| s.to_str()) {
@@ -60,6 +86,14 @@ impl AudioSample {
             }
             let decoded = decoder.decode(&packet)?;
             let spec = *decoded.spec();
+            if !(1..=2).contains(&spec.channels.count()) {
+                return Err("Expected mono or stereo audio".into());
+            }
+            if decoded.frames().saturating_mul(spec.channels.count())
+                > max_samples.saturating_sub(result.samples.len())
+            {
+                return Err("Decoded audio exceeds the available Playlist memory".into());
+            }
             if result.channels != 0
                 && (result.channels != spec.channels.count() || result.sample_rate != spec.rate)
             {

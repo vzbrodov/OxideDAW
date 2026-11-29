@@ -83,8 +83,8 @@ button sets unity gain.
 
 ## Files and editing
 
-Select a channel, then click a WAV, FLAC or MP3 in the library to assign it.
-Dropping audio on the window assigns it to the selected channel. The library
+In **Pattern**, select a channel, then click a WAV, FLAC or MP3 in the library
+to assign it. Dropping audio on the window assigns it to that channel. The library
 supports folder navigation, filtering and the selected channel assignment.
 
 Pattern, tempo and gain edits reach playback through a single validated,
@@ -113,27 +113,44 @@ Keyboard: Space plays/pauses when no text control is editing; Ctrl+S saves,
 Ctrl+Z undoes, Ctrl+Shift+Z redoes, and Ctrl+Q closes. These use Command on macOS.
 Smaller windows scroll the workspace; the minimum size is 1040×740.
 
-## Arrangement
+## Playlist
 
-Use the **Arrangement** tab above the step sequencer to edit and loop the
-saved bar order. The add button shows the selected pattern's name, for example
+**Pattern** and **Playlist** are separate windows on the same screen. Drag
+their title bars to move them and their borders to resize. The windows may
+overlap. The buttons above the workspace bring either window forward and
+select it for transport playback.
+
+Drop audio from the library or the file manager onto an audio lane. The Playlist
+starts with eight lanes. Use **+ Lane** to add lanes, up to 64.
+You can also select a file in the library and click where you want it to start.
+Tile width shows the clip's duration at the current BPM. Drag the body to move
+it between lanes or steps. Drag the right edge or edit the percentage to change
+its duration. This resamples the clip and changes its pitch. Select the clip
+and click **Duplicate** to place a copy after it, or **Remove clip** to delete it.
+The waveform shows the shape of the recording inside its tile.
+Use the horizontal scrollbar and **Zoom** to navigate. Click the ruler to set
+the start position or seek during playback. Stop resets the playhead to the beginning.
+Clip edits save with the project and undo in one step.
+
+Expand **Edit pattern bars** in the Playlist to edit the order. The
+add button shows the selected pattern's name, for example
 **+ Verse**. It inserts a bar that follows edits to that pattern.
 **+ Variation** captures the current pattern as an independent bar.
 **+ Rest** adds a bar with no new hits.
 
 Select a bar to move, replace or remove it. Double-click a bar to seek while
 the transport is active. The highlighted bar follows playback. Switching
-tabs, changing the bar order, or editing a named pattern used by the arrangement
-stops playback. Press Play to hear the updated sequence. Main-pattern, tempo
-and volume edits can update a running session. The whole arrangement is saved
-with the project and each bar edit is one undo action.
+tabs, editing clips or changing the bar order stops playback. Editing a linked
+named pattern also stops playback. Press Play to hear the updated sequence.
+When the Playlist contains audio clips, changing tempo also restarts playback
+on the next press of Play. Each bar edit is one undo action.
 
 ## Export a WAV
 
 Choose **File → Export WAV**, enter a new destination path, and select
 **16-bit PCM** (default), **24-bit PCM**, or **32-bit float**. Export captures
-the current edits, including unsaved ones. It renders the arrangement, or
-one main pattern when the arrangement is empty, with any sample tails.
+the current edits, including unsaved ones. It mixes audio clips, pattern bars
+and any sample tails.
 The stereo WAV uses the project sample rate.
 
 Export runs in the background and reports completion in the status bar.

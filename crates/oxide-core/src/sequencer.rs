@@ -87,6 +87,11 @@ pub struct Trigger {
     pub offset: usize,
 }
 
+pub enum SequenceEvent {
+    Step { step: usize, offset: usize },
+    Trigger(Trigger),
+}
+
 pub struct Transport {
     sample_rate: u32,
     bpm: f64,
@@ -177,8 +182,8 @@ impl Transport {
             return Err("Step is outside the sequence");
         }
         self.position = (step as f64 * self.sample_rate as f64 * 15.0 / self.bpm).round() as u64;
-        self.anchor_frame = self.position;
-        self.anchor_step = step as f64;
+        self.anchor_frame = 0;
+        self.anchor_step = 0.0;
         self.next_step = step as u64;
         Ok(())
     }
@@ -190,7 +195,7 @@ impl Transport {
                 / (self.sample_rate as f64 * 15.0)
     }
 
-    fn step_frame(&self, step: u64) -> u64 {
+    pub fn step_frame(&self, step: u64) -> u64 {
         (self.anchor_frame as f64
             + (step as f64 - self.anchor_step) * self.sample_rate as f64 * 15.0 / self.bpm)
             .round() as u64
@@ -221,6 +226,21 @@ impl Transport {
         bars: &[PlaybackBar],
         mut emit: impl FnMut(Trigger),
     ) {
+        self.process_sequence(frames, main, bars, |event| {
+            if let SequenceEvent::Trigger(trigger) = event {
+                emit(trigger);
+            }
+        });
+    }
+
+    /// Include the position of each step, even on silent bars.
+    pub fn process_sequence(
+        &mut self,
+        frames: usize,
+        main: &Pattern,
+        bars: &[PlaybackBar],
+        mut emit: impl FnMut(SequenceEvent),
+    ) {
         if !self.playing || frames == 0 {
             return;
         }
@@ -233,6 +253,11 @@ impl Transport {
             }
             let sequence_step = self.next_step % total_steps;
             self.next_step += 1;
+            let offset = frame.saturating_sub(self.position) as usize;
+            emit(SequenceEvent::Step {
+                step: sequence_step as usize,
+                offset,
+            });
             let pattern = match bars.get((sequence_step / STEPS as u64) as usize) {
                 Some(PlaybackBar::Rest {}) => continue,
                 Some(PlaybackBar::Variation { pattern }) => pattern,
@@ -242,12 +267,12 @@ impl Transport {
             for (track, steps) in pattern.steps.iter().enumerate() {
                 let velocity = steps[step];
                 if velocity != 0 {
-                    emit(Trigger {
+                    emit(SequenceEvent::Trigger(Trigger {
                         track,
                         step,
                         velocity,
-                        offset: frame.saturating_sub(self.position) as usize,
-                    });
+                        offset,
+                    }));
                 }
             }
         }

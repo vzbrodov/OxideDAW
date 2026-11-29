@@ -1,5 +1,6 @@
 //! Four-track offline/realtime renderer with bounded polyphony and no render-time allocation.
-use oxide_core::sequencer::{Pattern, PlaybackBar, Transport, TRACKS};
+use crate::playlist::{ClipPlayer, PlaylistAudio};
+use oxide_core::sequencer::{Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
 pub const VOICES_PER_TRACK: usize = 8;
@@ -32,6 +33,7 @@ pub struct PatternRenderer {
     pattern: Pattern,
     transport: Transport,
     tracks: [Track; TRACKS],
+    clips: ClipPlayer,
     sample_rate: u32,
     volume: f32,
     paused: bool,
@@ -62,11 +64,16 @@ impl PatternRenderer {
                 voices: [SamplerVoice::default(); VOICES_PER_TRACK],
                 next_voice: 0,
             }),
+            clips: ClipPlayer::default(),
             sample_rate,
             volume,
             paused: false,
             peaks: [0.0; TRACKS + 2],
         })
+    }
+
+    pub(crate) fn set_playlist(&mut self, audio: PlaylistAudio) {
+        self.clips = ClipPlayer::new(audio);
     }
 
     pub fn play(&mut self) {
@@ -82,6 +89,7 @@ impl PatternRenderer {
         self.transport.stop();
         self.paused = false;
         self.clear_voices();
+        self.clips.clear();
     }
     fn clear_voices(&mut self) {
         for track in &mut self.tracks {
@@ -109,6 +117,7 @@ impl PatternRenderer {
     ) -> Result<(), &'static str> {
         self.transport.seek_sequence_step(step, arrangement)?;
         self.clear_voices();
+        self.clips.seek(step, &self.transport, self.sample_rate);
         Ok(())
     }
 
@@ -159,22 +168,33 @@ impl PatternRenderer {
         }
         let mut cursor = 0;
         let tracks = &mut self.tracks;
+        let clips = &mut self.clips;
         let rate = self.sample_rate;
         let volume = self.volume;
         let peaks = &mut self.peaks;
         self.transport
-            .process_arrangement(output.len(), &self.pattern, arrangement, |event| {
+            .process_sequence(output.len(), &self.pattern, arrangement, |event| {
+                let offset = match &event {
+                    SequenceEvent::Step { offset, .. } => *offset,
+                    SequenceEvent::Trigger(trigger) => trigger.offset,
+                };
                 mix(
                     tracks,
+                    clips,
                     rate,
                     volume,
                     peaks,
-                    &mut output[cursor..event.offset],
+                    &mut output[cursor..offset],
                 );
-                cursor = event.offset;
-                tracks[event.track].trigger(event.velocity);
+                cursor = offset;
+                match event {
+                    SequenceEvent::Step { step, .. } => clips.start_step(step, rate),
+                    SequenceEvent::Trigger(trigger) => {
+                        tracks[trigger.track].trigger(trigger.velocity);
+                    }
+                }
             });
-        mix(tracks, rate, volume, peaks, &mut output[cursor..]);
+        mix(tracks, clips, rate, volume, peaks, &mut output[cursor..]);
     }
 
     /// After the one-shot boundary, return only frames with remaining voices.
@@ -186,11 +206,13 @@ impl PatternRenderer {
                 .tracks
                 .iter()
                 .any(|track| track.voices.iter().any(SamplerVoice::is_active))
+                && !self.clips.is_active()
             {
                 return index;
             }
             mix(
                 &mut self.tracks,
+                &mut self.clips,
                 self.sample_rate,
                 self.volume,
                 &mut self.peaks,
@@ -203,6 +225,7 @@ impl PatternRenderer {
 
 fn mix(
     tracks: &mut [Track; TRACKS],
+    clips: &mut ClipPlayer,
     rate: u32,
     volume: f32,
     peaks: &mut [f32; TRACKS + 2],
@@ -216,6 +239,9 @@ fn mix(
             sum[0] += value[0];
             sum[1] += value[1];
         }
+        let clip = clips.mix();
+        sum[0] += clip[0];
+        sum[1] += clip[1];
         *frame = sum.map(|value| (value * volume).clamp(-1.0, 1.0));
         peaks[TRACKS] = peaks[TRACKS].max(frame[0].abs());
         peaks[TRACKS + 1] = peaks[TRACKS + 1].max(frame[1].abs());

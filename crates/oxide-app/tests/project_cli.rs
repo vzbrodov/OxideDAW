@@ -505,6 +505,68 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn playlist_mixes_overlaps_and_packs_audio_without_changing_the_wav() {
+    let fixture = Fixture::new();
+    fixture.wave_samples(1, &vec![4096; 9000]);
+    fs::rename(fixture.0.join("sample.wav"), fixture.0.join("long.wav")).unwrap();
+    fixture.wave_samples(1, &[8192, 8192, 8192]);
+    let path = fixture.0.join("beat.oxide.json");
+    let mut project = Project {
+        bpm: 120.0,
+        sample_rate: 8000,
+        master_volume: 1.0,
+        ..Project::default()
+    };
+    project.tracks[0].sample = Some("sample.wav".into());
+    project.pattern.set(0, 14, 127).unwrap();
+    project.save_new(&path).unwrap();
+    let result = fixture.edit(concat!(
+        r#"[{"command":"add_audio_clip","clip":{"id":11,"sample":"long.wav","lane":0,"start_step":12,"duration_seconds":1.125}},"#,
+        r#"{"command":"add_audio_clip","clip":{"id":22,"sample":"sample.wav","lane":1,"start_step":13,"duration_seconds":0.000375}}]"#,
+        "\n",
+        r#"[{"command":"set_audio_lane_count","lanes":10},"#,
+        r#"{"command":"move_audio_clip","clip_id":22,"lane":9,"start_step":14},"#,
+        r#"{"command":"set_audio_clip_stretch","clip_id":22,"stretch":2.0}]"#,
+        "\nundo\nredo\nsave\nquit\n",
+    ));
+    assert!(result.status.success(), "{result:?}");
+    let saved = Project::load(&path).unwrap();
+    assert_eq!(saved.audio_lanes, 10);
+    assert_eq!(saved.audio_clips[1].lane, 9);
+    assert_eq!(saved.audio_clips[1].start_step, 14);
+    assert_eq!(saved.audio_clips[1].stretch, 2.0);
+
+    let result = fixture.run(&["project-export", "beat.oxide.json", "playlist.wav"]);
+    assert!(result.status.success(), "{result:?}");
+    let audio = oxide_dsp::sample::AudioSample::load(&fixture.0.join("playlist.wav")).unwrap();
+    assert_eq!(audio.samples.len(), 32_000 * 2);
+    for (index, frame) in audio.samples.as_chunks::<2>().0.iter().enumerate() {
+        let expected = match index {
+            14_000..=14_002 => 0.625,
+            14_003..=14_005 => 0.375,
+            12_000..=20_999 => 0.125,
+            _ => 0.0,
+        };
+        assert_eq!(*frame, [expected; 2], "frame {index}");
+    }
+
+    let result = fixture.run(&["project-pack", "beat.oxide.json", "album"]);
+    assert!(result.status.success(), "{result:?}");
+    fs::rename(fixture.0.join("album"), fixture.0.join("moved")).unwrap();
+    fs::remove_file(fixture.0.join("long.wav")).unwrap();
+    let result = fixture.run(&["project-export", "moved/project.oxide.json", "packed.wav"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(fixture.0.join("playlist.wav")).unwrap(),
+        fs::read(fixture.0.join("packed.wav")).unwrap()
+    );
+    let missing = fixture.run(&["project-export", "beat.oxide.json", "missing.wav"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Audio clip 11"));
+    assert!(!fixture.0.join("missing.wav").exists());
+}
+
+#[test]
 fn creates_portable_project_and_reports_missing_media_after_move() {
     let fixture = Fixture::new();
     fixture.wave();

@@ -1,5 +1,6 @@
 //! Offline export through the same sequencer and mixer as live playback.
 use crate::pattern::PatternRenderer;
+use crate::playlist::PlaylistAudio;
 use oxide_core::{
     sequencer::{PlaybackBar, TRACKS},
     storage::write_file,
@@ -50,7 +51,14 @@ pub fn export_pattern(
     samples: [AudioSample; TRACKS],
     destination: &Path,
 ) -> io::Result<()> {
-    export(project, samples, &[], destination, WavEncoding::Pcm16)
+    export(
+        project,
+        samples,
+        &[],
+        PlaylistAudio::default(),
+        destination,
+        WavEncoding::Pcm16,
+    )
 }
 
 /// Export the saved arrangement, or one main pattern when the arrangement is empty.
@@ -70,16 +78,53 @@ pub fn export_project_as(
     destination: &Path,
     encoding: WavEncoding,
 ) -> io::Result<()> {
-    let bars = project
+    if !project.audio_clips.is_empty() {
+        return Err(io::Error::other(
+            "Audio clips require a project media directory",
+        ));
+    }
+    export_playlist(
+        project,
+        samples,
+        PlaylistAudio::default(),
+        destination,
+        encoding,
+    )
+}
+
+pub fn export_playlist_as(
+    project: &Project,
+    samples: [AudioSample; TRACKS],
+    media_base: &Path,
+    destination: &Path,
+    encoding: WavEncoding,
+) -> io::Result<()> {
+    let playlist = PlaylistAudio::load(project, media_base)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    export_playlist(project, samples, playlist, destination, encoding)
+}
+
+fn export_playlist(
+    project: &Project,
+    samples: [AudioSample; TRACKS],
+    playlist: PlaylistAudio,
+    destination: &Path,
+    encoding: WavEncoding,
+) -> io::Result<()> {
+    let mut bars = project
         .playback_bars()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    export(project, samples, &bars, destination, encoding)
+    playlist
+        .extend_arrangement(&mut bars, project.sample_rate, project.bpm)
+        .map_err(io::Error::other)?;
+    export(project, samples, &bars, playlist, destination, encoding)
 }
 
 fn export(
     project: &Project,
     samples: [AudioSample; TRACKS],
     arrangement: &[PlaybackBar],
+    playlist: PlaylistAudio,
     destination: &Path,
     encoding: WavEncoding,
 ) -> io::Result<()> {
@@ -93,6 +138,7 @@ fn export(
         project.master_volume,
     )
     .map_err(io::Error::other)?;
+    renderer.set_playlist(playlist);
     renderer.set_looping(false);
     let sequence_frames = renderer.sequence_end_frame(arrangement);
     if sequence_frames > max_frames {

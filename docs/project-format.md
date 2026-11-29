@@ -1,11 +1,11 @@
-# Project format v3
+# Project format v4
 
-OxideDAW stores a four-track session as UTF-8 JSON. The suggested
+OxideDAW stores projects as UTF-8 JSON. The suggested
 extension is `.oxide.json`. Media is referenced separately and never embedded.
 
 | Field | Meaning |
 | --- | --- |
-| `format_version` | Required integer `3` for new documents. Loading v1 or v2 upgrades the project in memory. An explicit save writes v3. |
+| `format_version` | Required integer `4` for new documents. Loading v1–v3 upgrades the project in memory. An explicit save writes v4. |
 | `name` | Nonempty project name. |
 | `bpm` | Finite tempo between 1 and 999. |
 | `sample_rate` | Positive target offline sample rate; must allow at least one frame per step. Live output follows the device's sample rate. |
@@ -16,7 +16,9 @@ extension is `.oxide.json`. Media is referenced separately and never embedded.
 | `tracks[].sample` | UTF-8 path, or `null` when unassigned. |
 | `pattern.steps` | Exactly four arrays of sixteen integer velocities. `0` disables the step; `1..127` triggers a sample. |
 | `patterns` | Optional list of up to 256 named patterns. Each contains a unique nonzero integer `id`, a nonblank `name` of up to 128 UTF-8 bytes, and a `pattern` with the same grid as the main pattern. |
-| `arrangement` | Optional list of bars, in playback order. An omitted or empty list exports the main pattern once. |
+| `arrangement` | Optional list of pattern bars, in playback order. An omitted or empty list uses the main pattern in the first bar. |
+| `audio_lanes` | Number of Playlist audio lanes, between 1 and 64. Omitted values default to 8. |
+| `audio_clips` | Optional list of up to 256 audio clips. Each has a unique nonzero integer `id`, a UTF-8 `sample` path, a zero-based `lane` and `start_step` (0–65535), and a finite positive source `duration_seconds` captured at import. Optional `stretch` multiplies the duration (0.125–8, default 1). |
 
 Project JSON is limited to 16 MiB, including whitespace.
 Unknown fields, invalid array sizes, malformed JSON and out-of-range values are
@@ -31,10 +33,10 @@ For a portable session, put the WAVs next to the JSON or in a subdirectory, then
 move that directory as a unit. Manually written relative paths may also use `..`.
 
 `project-pack SOURCE.oxide.json NEW_DIRECTORY` creates `project.oxide.json`
-and copies assigned sample files into `media/`, with filenames based on stable
-track IDs. The packed document uses relative references. Unassigned tracks stay
+and copies assigned samples and Playlist audio into `media/`, with filenames
+based on stable track and clip IDs. The packed document uses relative references. Unassigned tracks stay
 unassigned. The command preserves source files and refuses an existing output
-directory. A missing or unreadable sample is reported by track and path.
+directory. A missing or unreadable sample is reported by track or clip ID and path.
 Use `set_sample` in `project-edit`, or assign a replacement in the desktop sample
 browser and save before retrying. Packing copies sample bytes. Playback and
 export still perform audio decoding.
@@ -64,18 +66,28 @@ Existing main bars, independent variations, rests, and media references keep
 their original meaning after migration. Named patterns share the project's
 four track slots. Playback and export resolve pattern references before rendering.
 
-`project-export` renders all bars in order and drains any remaining sample
-tails at the end. The CLI accepts `--format pcm16` (default), `--format pcm24`,
+Each Playlist clip starts on the shared step grid. The decoded source length times
+`stretch` determines its playback length. Stretch resamples the source and changes
+pitch. The saved duration draws the tile, including when the file
+is missing. Overlapping clips and pattern hits sum before master gain and
+limiting. Playback and export extend the sequence to the end of the last bar
+that contains audio. Clips can extend through bar 4096 and share a 128 MiB decoded
+audio budget. Clip lanes organize the timeline and feed the same master output.
+
+`project-export` mixes pattern bars and audio clips, then drains remaining
+sample tails. The CLI accepts `--format pcm16` (default), `--format pcm24`,
 and `--format float32` after the output path. All three write stereo RIFF WAVE.
 Float WAV uses the IEEE float format tag and a `fact` chunk whose sample
 count is the number of frames per channel.
 [IBM and Microsoft RIFF update](https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/Docs/RIFFNEW.pdf)
 
 `project-play` loops the main pattern by default.
-`project-play PROJECT --arrangement [DEVICE]` loops the complete arrangement
+`project-play PROJECT --arrangement [DEVICE]` loops the complete Playlist
 at the audio device's sample rate. Voice tails can overlap the wrap into
 the first bar. In this mode, `seek` counts steps across bars starting at zero.
-It clears the current voices and preserves play/pause.
+Seeking cuts existing pattern tails, resumes any audio clip spanning the target,
+and preserves play/pause. Restart Playlist playback to change tempo when clips
+are present.
 
 ## Editing
 
@@ -99,6 +111,11 @@ session-local and capped at 128 actions.
 | `rename_pattern` | `pattern_id`, `name` |
 | `remove_pattern` | `pattern_id`. Replace or remove its arrangement bars before deleting it. |
 | `remove_pattern_and_keep_bars` | `pattern_id`. Replaces every link to the deleted pattern with an independent variation in the same bar. Undo restores the pattern and all its links in one action. |
+| `add_audio_clip` | `clip`, an entry with the fields listed under `audio_clips`. |
+| `move_audio_clip` | `clip_id`, `lane`, and `start_step`. |
+| `remove_audio_clip` | `clip_id`. Removes the clip from the Playlist. |
+| `set_audio_clip_stretch` | `clip_id` and `stretch`. |
+| `set_audio_lane_count` | `lanes`. Existing clips must fit within the new count. |
 
 For example: `{"command":"set_step","track_id":1,"step":0,"velocity":100}`.
 

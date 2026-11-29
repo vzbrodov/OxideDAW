@@ -11,20 +11,91 @@ enum BarEdit {
 }
 
 impl Workspace {
-    pub(super) fn sequence_view(&mut self, ui: &mut egui::Ui) {
-        let was_arrangement = self.arrangement_mode;
+    pub(super) fn show_editors(&mut self, ctx: &egui::Context, bounds: Rect, allow_drop: bool) {
+        let playlist_id = egui::Id::new("playlist-window");
+        let pattern_id = egui::Id::new("pattern-window");
+        let width = (bounds.width() * 0.88)
+            .max(625.0)
+            .min(bounds.width() - 12.0);
+        let pattern_size = vec2(width, (bounds.height() * 0.39).max(170.0));
+        let playlist_size = vec2(width, (bounds.height() * 0.48).max(170.0));
+        let mut pattern_open = self.pattern_open;
+        let mut playlist_open = self.playlist_open;
+        egui::Window::new("Pattern")
+            .id(pattern_id)
+            .open(&mut pattern_open)
+            .default_pos(bounds.min + vec2(4.0, bounds.height() * 0.54))
+            .default_size(pattern_size)
+            .min_width(565.0)
+            .min_height(120.0)
+            .constrain_to(bounds)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                self.sampler(ui);
+                self.rack(ui);
+            });
+        egui::Window::new("Playlist")
+            .id(playlist_id)
+            .open(&mut playlist_open)
+            .default_pos(bounds.min + vec2((bounds.width() - width - 16.0).max(4.0), 4.0))
+            .default_size(playlist_size)
+            .min_width(550.0)
+            .min_height(160.0)
+            .constrain_to(bounds)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                egui::CollapsingHeader::new("Edit pattern bars").show(ui, |ui| {
+                    self.pattern_controls(ui);
+                    self.arranger(ui);
+                });
+                self.playlist_view(ui, allow_drop);
+            });
+        self.pattern_open = pattern_open;
+        self.playlist_open = playlist_open;
+        let pattern_layer = egui::LayerId::new(egui::Order::Middle, pattern_id);
+        if let Some(path) = ctx
+            .input(|i| {
+                let pointer = i.pointer.interact_pos()?;
+                let path = i.raw.dropped_files.first()?.path.clone()?;
+                Some((path, pointer))
+            })
+            .filter(|(_, pointer)| allow_drop && ctx.layer_id_at(*pointer) == Some(pattern_layer))
+            .map(|(path, _)| path)
+        {
+            self.assign(&path);
+        }
+    }
+
+    pub(super) fn editor_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.selectable_value(&mut self.arrangement_mode, false, "Pattern");
-            ui.selectable_value(&mut self.arrangement_mode, true, "Arrangement");
+            for (playlist, name, id) in [
+                (false, "Pattern", "pattern-window"),
+                (true, "Playlist", "playlist-window"),
+            ] {
+                if ui
+                    .selectable_label(self.arrangement_mode == playlist, name)
+                    .on_hover_text(format!("Show {name} and select it for playback"))
+                    .clicked()
+                {
+                    if playlist {
+                        self.playlist_open = true;
+                    } else {
+                        self.pattern_open = true;
+                    }
+                    ui.ctx()
+                        .move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::new(id)));
+                    self.select_play_target(playlist);
+                }
+            }
         });
-        if was_arrangement != self.arrangement_mode {
+    }
+
+    pub(super) fn select_play_target(&mut self, playlist: bool) {
+        if self.arrangement_mode != playlist {
+            self.arrangement_mode = playlist;
             self.playback = None;
             self.playback_bars.clear();
             self.playing = false;
-        }
-        if self.arrangement_mode {
-            self.arranger(ui);
         }
     }
 
@@ -44,7 +115,8 @@ impl Workspace {
         let current = self
             .playback
             .as_ref()
-            .map(|playback| (playback.position_steps() as usize / STEPS) % count.max(1));
+            .filter(|_| self.arrangement_mode)
+            .map(|playback| (playback.position_steps() as usize % playback.step_count()) / STEPS);
         let first = (selected / BARS_PER_PAGE) * BARS_PER_PAGE;
         let end = (first + BARS_PER_PAGE).min(count);
         let mut edit = None;
@@ -58,7 +130,7 @@ impl Workspace {
             .show(ui, |ui| {
                 ui.set_min_width(content_width);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Arrangement").strong());
+                    ui.label(RichText::new("Pattern bars").strong());
                     ui.separator();
                     ui.label(
                         RichText::new(format!("{count} bars"))
@@ -217,7 +289,7 @@ impl Workspace {
         if let Some(edit) = edit {
             self.edit_bar(edit);
         }
-        if let Some(step) = seek {
+        if let Some(step) = seek.filter(|_| self.arrangement_mode) {
             self.send(PlaybackCommand::SeekStep(step));
         }
     }
@@ -250,19 +322,20 @@ impl Workspace {
     }
 
     pub(super) fn rack_play_step(&self) -> Option<usize> {
-        let step = self.playback.as_ref()?.position_steps() as usize;
+        let playback = self.playback.as_ref()?;
+        let step = playback.position_steps() as usize % playback.step_count();
         let bars = &self.session.editor.project().arrangement;
         let matches = if !self.arrangement_mode {
             true
         } else if bars.is_empty() {
-            self.selected_pattern.is_none()
+            self.selected_pattern.is_none() && step < STEPS
         } else {
-            match &bars[(step / STEPS) % bars.len()] {
-                ArrangementBar::Main {} => self.selected_pattern.is_none(),
-                ArrangementBar::Pattern { pattern_id } => {
+            match bars.get(step / STEPS) {
+                Some(ArrangementBar::Main {}) => self.selected_pattern.is_none(),
+                Some(ArrangementBar::Pattern { pattern_id }) => {
                     self.selected_pattern == Some(*pattern_id)
                 }
-                ArrangementBar::Variation { .. } | ArrangementBar::Rest {} => false,
+                _ => false,
             }
         };
         matches.then_some(step % STEPS)
@@ -281,6 +354,51 @@ fn bar_label(bar: &ArrangementBar) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_and_playlist_windows_can_move_and_overlap() {
+        let ctx = egui::Context::default();
+        let mut app = Workspace::new(Session::open(None).unwrap(), &ctx).unwrap();
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1050.0, 850.0));
+        let pattern_id = egui::Id::new("pattern-window");
+        let playlist_id = egui::Id::new("playlist-window");
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_editors(ctx, bounds, true),
+            );
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let area = |id| ctx.memory(|mem| mem.area_rect(id)).unwrap();
+        let pattern = area(pattern_id);
+        let playlist = area(playlist_id);
+        assert!(pattern.top() > playlist.top());
+        let handle = pattern.center_top() + vec2(70.0, 14.0);
+        let moved = handle - vec2(0.0, 220.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(handle)]);
+        frame(vec![button(handle, true)]);
+        frame(vec![egui::Event::PointerMoved(moved)]);
+        frame(vec![button(moved, false)]);
+        let new_pattern = area(pattern_id);
+        assert!(new_pattern.top() < pattern.top() - 100.0);
+        let overlap = new_pattern.intersect(playlist);
+        assert!(overlap.is_positive());
+        assert_eq!(
+            ctx.layer_id_at(overlap.center()).map(|layer| layer.id),
+            Some(pattern_id)
+        );
+    }
 
     #[test]
     fn arrangement_edits_share_project_history_and_variations_are_snapshots() {

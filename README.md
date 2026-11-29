@@ -19,7 +19,7 @@ Pattern playback accepts transport commands; Enter quits.
 A native studio workspace provides a four-channel rhythm panel, a sample browser,
 step and velocity editing, a sampler with rotary controls, stereo peak meters,
 transport, master fader, project storage and undo/redo.
-The workspace builds and 45 tests pass. Playback on real audio hardware remains
+The workspace builds and has automated tests. Playback on real audio hardware remains
 unverified. The DAW features
 described below are planned, unless explicitly marked complete.
 
@@ -85,7 +85,14 @@ onto the window. Click steps to build the beat; right-click a step to select it
 for velocity editing. Space plays/pauses, Ctrl+S saves, Ctrl+Z undoes and
 Ctrl+Shift+Z redoes. The native interface uses eframe/egui with OpenGL on Linux
 X11 or Wayland; CLI playback can still be built without the `gui` feature.
-The Arrangement tab edits the saved bar order and loops it through the transport.
+**Pattern** and **Playlist** open as movable, resizable windows in the same workspace.
+Use their buttons above the workspace to bring an editor forward and select it for playback.
+Start with eight audio lanes and use **+ Lane** to add more.
+Drag a WAV, FLAC or MP3 from the library or file manager onto the grid.
+Clips start at their original length and play together where they overlap.
+Drag a clip's right edge to change its duration and pitch.
+Click the ruler to choose where playback starts. Select a clip and click
+**Duplicate** to place a copy after it.
 See [workspace controls, design and runtime requirements](docs/interface.md).
 
 ![OxideDAW pattern workspace](docs/images/workspace.png)
@@ -110,9 +117,9 @@ the project directory; external samples are stored as absolute paths. Audio is
 referenced, so move the media together with the JSON to keep a portable project.
 Missing media is reported by `project-info` and does not prevent document loading.
 `project-play` reports the affected track and file before opening an audio stream.
-With `--arrangement`, `project-play` loops the saved bars at the device's sample
-rate. An empty arrangement loops the main pattern. Unassigned tracks are silent
-in arrangement mode, and missing assigned media is reported before playback.
+With `--arrangement`, `project-play` loops the Playlist at the device's sample
+rate. If the pattern bar list is empty, the main pattern plays in the first bar.
+Unassigned tracks are silent, and missing media is reported before playback.
 See [the project format](docs/project-format.md) for editing and storage details.
 
 To collect a project and copies of its assigned samples in a new folder:
@@ -136,9 +143,9 @@ cargo run -p oxide-app -- project-export beat.oxide.json beat-24.wav --format pc
 cargo run -p oxide-app -- project-export beat.oxide.json beat-float.wav --format float32
 ```
 
-Export renders the saved arrangement, or one 16-step pattern when the
-arrangement is empty. Each format writes stereo audio at the project's sample
-rate, including any ringing sample tails. The default is 16-bit PCM (`pcm16`).
+Export mixes pattern bars and audio clips, including any ringing sample tails.
+Each format writes stereo audio at the project's sample rate.
+The default is 16-bit PCM (`pcm16`).
 All formats use the same master output limited to the range −1 to +1.
 Export uses the saved BPM,
 step velocities and master volume without opening an audio device. Unassigned

@@ -22,27 +22,14 @@ impl SamplerVoice {
     /// Linear interpolation; samples and output rate must be validated up front.
     /// No clipping here: the mixer limits the sum once all voices are added.
     pub fn next_frame(&mut self, sample: &AudioSample, output_rate: u32) -> [f32; 2] {
-        let frames = sample.samples.len() / sample.channels;
-        let index = self.position as usize;
-        if !self.active || index >= frames {
-            self.active = false;
+        if !self.active {
             return [0.0; 2];
         }
-        let next = (index + 1).min(frames - 1);
-        let fraction = (self.position - index as f64) as f32;
-        let output = std::array::from_fn(|channel| {
-            let channel = channel.min(sample.channels - 1);
-            let a = sample.samples[index * sample.channels + channel];
-            let b = sample.samples[next * sample.channels + channel];
-            let value = (a + (b - a) * fraction) * self.gain;
-            if value.is_finite() {
-                value
-            } else {
-                0.0
-            }
-        });
+        let output = sample
+            .frame_at(self.position)
+            .map(|value| value * self.gain);
         self.position += sample.sample_rate as f64 / output_rate as f64;
-        if self.position >= frames as f64 {
+        if self.position >= (sample.samples.len() / sample.channels) as f64 {
             self.active = false;
         }
         output

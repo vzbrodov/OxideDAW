@@ -107,16 +107,21 @@ impl Session {
         let mut document = self.editor.project().clone();
         for track in &mut document.tracks {
             if let Some(sample) = &track.sample {
-                let absolute = self.media_base.join(sample);
-                track.sample = Some(
-                    parent
-                        .and_then(|parent| absolute.strip_prefix(parent).ok())
-                        .unwrap_or(&absolute)
-                        .to_owned(),
-                );
+                track.sample = Some(self.rebase(sample, parent));
             }
         }
+        for clip in &mut document.audio_clips {
+            clip.sample = self.rebase(&clip.sample, parent);
+        }
         document
+    }
+
+    fn rebase(&self, sample: &Path, parent: Option<&Path>) -> PathBuf {
+        let absolute = self.media_base.join(sample);
+        parent
+            .and_then(|parent| absolute.strip_prefix(parent).ok())
+            .unwrap_or(&absolute)
+            .to_owned()
     }
 }
 

@@ -1,5 +1,5 @@
 //! Versioned project documents. File I/O and validation belong on the control thread.
-use crate::sequencer::{ArrangementBar, Pattern, PlaybackBar, Transport, TRACKS};
+use crate::sequencer::{ArrangementBar, Pattern, PlaybackBar, Transport, STEPS, TRACKS};
 use crate::storage::{parent_directory, write_file};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,9 +10,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 pub const MAX_NAMED_PATTERNS: usize = 256;
 pub const MAX_PATTERN_NAME_BYTES: usize = 128;
+pub const MAX_AUDIO_CLIPS: usize = 256;
+pub const MAX_AUDIO_LANES: usize = 64;
+pub const MIN_CLIP_STRETCH: f64 = 0.125;
+pub const MAX_CLIP_STRETCH: f64 = 8.0;
+pub const MAX_CLIP_START_STEP: usize = 4096 * STEPS - 1;
 const MAX_PROJECT_BYTES: usize = 16 * 1024 * 1024;
 const PROJECT_TOO_LARGE: &str = "Project JSON exceeds the 16 MiB size limit";
 pub type ProjectResult<T> = Result<T, Box<dyn Error>>;
@@ -54,6 +59,27 @@ pub struct NamedPattern {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AudioClip {
+    pub id: u64,
+    pub sample: PathBuf,
+    pub lane: usize,
+    pub start_step: usize,
+    /// Source duration at import, used to show the clip even if its media is missing.
+    pub duration_seconds: f64,
+    #[serde(default = "default_stretch")]
+    pub stretch: f64,
+}
+
+fn default_stretch() -> f64 {
+    1.0
+}
+
+fn default_audio_lanes() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Project {
     pub format_version: u32,
     pub name: String,
@@ -69,6 +95,10 @@ pub struct Project {
     /// Empty uses the main pattern by itself.
     #[serde(default)]
     pub arrangement: Vec<ArrangementBar>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_clips: Vec<AudioClip>,
+    #[serde(default = "default_audio_lanes")]
+    pub audio_lanes: usize,
 }
 
 impl Default for Project {
@@ -87,6 +117,8 @@ impl Default for Project {
             pattern: Pattern::default(),
             patterns: Vec::new(),
             arrangement: Vec::new(),
+            audio_clips: Vec::new(),
+            audio_lanes: default_audio_lanes(),
         }
     }
 }
@@ -139,6 +171,30 @@ impl Project {
                 }
             }
         }
+        if self.audio_clips.len() > MAX_AUDIO_CLIPS {
+            return Err("Project may contain at most 256 audio clips");
+        }
+        if !(1..=MAX_AUDIO_LANES).contains(&self.audio_lanes) {
+            return Err("Playlist must have between 1 and 64 audio lanes");
+        }
+        ids.clear();
+        for clip in &self.audio_clips {
+            if clip.id == 0 || !ids.insert(clip.id) {
+                return Err("Audio clip IDs must be nonzero and unique");
+            }
+            if clip.lane >= self.audio_lanes || clip.start_step > MAX_CLIP_START_STEP {
+                return Err("Audio clip position is outside the Playlist");
+            }
+            if clip.sample.as_os_str().is_empty() || clip.sample.to_str().is_none() {
+                return Err("Audio clip paths must be nonempty UTF-8 paths");
+            }
+            if !clip.duration_seconds.is_finite() || clip.duration_seconds <= 0.0 {
+                return Err("Audio clip duration must be positive and finite");
+            }
+            if !(MIN_CLIP_STRETCH..=MAX_CLIP_STRETCH).contains(&clip.stretch) {
+                return Err("Audio clip stretch must be between 0.125 and 8");
+            }
+        }
         Ok(())
     }
 
@@ -172,15 +228,19 @@ impl Project {
             return Err(PROJECT_TOO_LARGE.into());
         }
         let mut project: Self = serde_json::from_str(json)?;
-        if matches!(project.format_version, 1 | 2) {
-            if (project.format_version == 1 && !project.arrangement.is_empty())
+        if matches!(project.format_version, 1 | 2)
+            && ((project.format_version == 1 && !project.arrangement.is_empty())
                 || !project.patterns.is_empty()
                 || project
                     .arrangement
                     .iter()
-                    .any(|bar| matches!(bar, ArrangementBar::Pattern { .. }))
-            {
-                return Err("Project contains features unavailable in its format version".into());
+                    .any(|bar| matches!(bar, ArrangementBar::Pattern { .. })))
+        {
+            return Err("Project contains features unavailable in its format version".into());
+        }
+        if matches!(project.format_version, 1..=3) {
+            if !project.audio_clips.is_empty() || project.audio_lanes != default_audio_lanes() {
+                return Err("Audio clips and custom lanes require project format v4".into());
             }
             project.format_version = FORMAT_VERSION;
         }
@@ -352,6 +412,46 @@ mod tests {
                 .unwrap(),
             Path::new("session/samples/удар 0.wav")
         );
+    }
+
+    #[test]
+    fn upgrades_v3_and_validates_audio_clip_positions_and_ids() {
+        let mut json = serde_json::to_value(Project::default()).unwrap();
+        json["format_version"] = serde_json::json!(3);
+        assert_eq!(
+            Project::from_json(&json.to_string()).unwrap(),
+            Project::default()
+        );
+        let clip = AudioClip {
+            id: 7,
+            sample: "audio.wav".into(),
+            lane: default_audio_lanes() - 1,
+            start_step: MAX_CLIP_START_STEP,
+            duration_seconds: 2.5,
+            stretch: 1.0,
+        };
+        json["audio_clips"] = serde_json::json!([clip]);
+        assert!(Project::from_json(&json.to_string()).is_err());
+        json["format_version"] = serde_json::json!(FORMAT_VERSION);
+        assert_eq!(
+            Project::from_json(&json.to_string())
+                .unwrap()
+                .audio_clips
+                .as_slice(),
+            std::slice::from_ref(&clip)
+        );
+
+        let mut project = Project {
+            audio_clips: vec![clip.clone(), clip],
+            ..Project::default()
+        };
+        assert!(project.validate().is_err());
+        project.audio_clips.pop();
+        project.audio_clips[0].lane = default_audio_lanes();
+        assert!(project.validate().is_err());
+        project.audio_clips[0].lane = 0;
+        project.audio_clips[0].start_step = MAX_CLIP_START_STEP + 1;
+        assert!(project.validate().is_err());
     }
 
     #[test]

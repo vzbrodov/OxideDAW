@@ -198,6 +198,9 @@ impl Workspace {
                             ui.add_space(12.0);
                             if w::icon_button(ui, Icon::Rewind, "Return to start", false).clicked()
                             {
+                                if self.arrangement_mode {
+                                    self.playlist.cursor_step = 0;
+                                }
                                 self.send(PlaybackCommand::SeekStep(0));
                             }
                             if w::icon_button(ui, Icon::Stop, "Stop", false).clicked() {
@@ -249,7 +252,10 @@ impl Workspace {
                             );
                             let position =
                                 self.playback.as_ref().map_or(0.0, Playback::position_steps);
-                            let bars = self.session.editor.project().arrangement.len().max(1);
+                            let bars = self.playback.as_ref().map_or_else(
+                                || self.session.editor.project().arrangement.len().max(1),
+                                |playback| playback.step_count() / STEPS,
+                            );
                             let position = if self.arrangement_mode {
                                 position.rem_euclid((bars * STEPS) as f32)
                             } else {
@@ -307,19 +313,13 @@ impl Workspace {
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("4/4     1/16").monospace().color(TEXT));
-                                let source = if self.arrangement_mode
-                                    && !self.session.editor.project().arrangement.is_empty()
-                                {
+                                let source = if self.arrangement_mode {
                                     format!(
-                                        "Arrangement  •  {bars} bar{}",
+                                        "Playlist  •  {bars} bar{}",
                                         if bars == 1 { "" } else { "s" }
                                     )
                                 } else {
-                                    let name = if self.arrangement_mode {
-                                        "Main pattern"
-                                    } else {
-                                        self.rack_pattern_name()
-                                    };
+                                    let name = self.rack_pattern_name();
                                     format!("Pattern  •  {name}")
                                 };
                                 let fitted =
@@ -460,15 +460,26 @@ impl Workspace {
                                 continue;
                             }
                             let directory = path.is_dir();
+                            let draggable = self.playlist_open && !directory;
                             let (rect, response) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), 25.0),
-                                Sense::click(),
+                                if draggable {
+                                    Sense::click_and_drag()
+                                } else {
+                                    Sense::click()
+                                },
                             );
+                            if draggable {
+                                response.dnd_set_drag_payload(path.clone());
+                            }
                             response.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
                             });
-                            let selected =
-                                self.loaded_paths[self.selected].as_deref() == Some(path.as_path());
+                            let selected = if self.arrangement_mode {
+                                self.playlist.source.as_deref() == Some(path.as_path())
+                            } else {
+                                self.loaded_paths[self.selected].as_deref() == Some(path.as_path())
+                            };
                             if selected || response.hovered() || response.has_focus() {
                                 ui.painter().rect_filled(
                                     rect,
@@ -514,6 +525,8 @@ impl Workspace {
                     if path.is_dir() {
                         self.folder = path.display().to_string();
                         self.refresh_browser();
+                    } else if self.arrangement_mode {
+                        self.playlist.source = Some(path);
                     } else {
                         self.assign(&path);
                     }
@@ -523,6 +536,16 @@ impl Workspace {
                     .fill(BACK)
                     .inner_margin(11)
                     .show(ui, |ui| {
+                        if self.arrangement_mode {
+                            ui.label(
+                                RichText::new(
+                                    "Drag a file to a lane, or select it here and click the grid.",
+                                )
+                                .size(10.5)
+                                .color(MUTED),
+                            );
+                            return;
+                        }
                         ui.label(RichText::new("ASSIGN TO CHANNEL").size(9.0).color(MUTED));
                         ui.label(
                             RichText::new(

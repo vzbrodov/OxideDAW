@@ -1,6 +1,6 @@
 //! Render a project snapshot outside the UI and audio threads.
 use super::*;
-use oxide_audio::export::export_project_as;
+use oxide_audio::export::export_playlist_as;
 use oxide_core::Project;
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -31,7 +31,7 @@ impl Workspace {
             self.notice("Choose the path of a new WAV file.", true);
             return;
         }
-        let project = self.session.editor.project().clone();
+        let project = self.session.document_for(None);
         let paths = std::array::from_fn(|track| self.session.sample_path(track));
         let encoding = self.wav_encoding;
         let (sender, receiver) = mpsc::channel();
@@ -93,7 +93,7 @@ fn write_wav(
             })?;
         }
     }
-    export_project_as(project, samples, destination, encoding)
+    export_playlist_as(project, samples, Path::new(""), destination, encoding)
         .map_err(|error| format!("Cannot export {}: {error}", destination.display()))
 }
 

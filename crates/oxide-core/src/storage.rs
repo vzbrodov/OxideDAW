@@ -48,7 +48,8 @@ pub fn write_file(
     Ok(())
 }
 
-pub(crate) fn parent_directory(path: &Path) -> &Path {
+/// Directory used to resolve references beside a file, including a bare filename.
+pub fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))

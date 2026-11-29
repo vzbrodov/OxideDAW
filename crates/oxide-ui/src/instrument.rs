@@ -301,7 +301,7 @@ impl Workspace {
         false
     }
 
-    fn pattern_controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn pattern_controls(&mut self, ui: &mut egui::Ui) {
         let mut selected = self.selected_pattern;
         ui.horizontal(|ui| {
             let response = egui::ComboBox::from_id_salt("rack-pattern")

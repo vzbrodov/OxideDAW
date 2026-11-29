@@ -4,13 +4,14 @@ use oxide_core::{
     Project,
 };
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
 };
 
 pub fn pack(source: &Path, directory: &Path) -> Result<PathBuf> {
-    let project = Project::load(source)?;
+    let mut project = Project::load(source)?;
     let mut media = Vec::new();
     let mut edits = Vec::new();
     for (index, track) in project.tracks.iter().enumerate() {
@@ -31,6 +32,30 @@ pub fn pack(source: &Path, directory: &Path) -> Result<PathBuf> {
             sample: Some(relative.clone()),
         });
         media.push((relative, input.take(size), size, description));
+    }
+    let mut clip_media: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for clip in &mut project.audio_clips {
+        let path = oxide_core::storage::parent_directory(source).join(&clip.sample);
+        match clip_media.entry(path) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                clip.sample = entry.get().clone();
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = entry.key();
+                let description = format!("Audio clip {}: {}", clip.id, path.display());
+                let (input, size) =
+                    open_sample(path).map_err(|error| format!("{description}: {error}"))?;
+                let mut name = PathBuf::from(format!("clip-{}", clip.id));
+                if let Some(extension) = path.extension().filter(|extension| extension.len() <= 16)
+                {
+                    name.set_extension(extension);
+                }
+                let relative = Path::new("media").join(name);
+                clip.sample = relative.clone();
+                entry.insert(relative.clone());
+                media.push((relative, input.take(size), size, description));
+            }
+        }
     }
     let mut editor = ProjectEditor::new(project)?;
     editor.apply_batch(&edits)?;

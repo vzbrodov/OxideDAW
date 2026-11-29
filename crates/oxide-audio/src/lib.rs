@@ -2,6 +2,7 @@
 pub mod export;
 pub mod pattern;
 pub mod playback;
+pub mod playlist;
 
 pub struct AudioEngineConfig {
     pub sample_rate: u32,

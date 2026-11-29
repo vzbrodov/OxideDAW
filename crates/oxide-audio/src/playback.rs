@@ -1,5 +1,6 @@
 //! Minimal playback with predecoded audio; callback performs no allocation or I/O.
 use crate::pattern::PatternRenderer;
+use crate::playlist::PlaylistAudio;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use oxide_core::sequencer::{sequence_step_count, Pattern, PlaybackBar, TRACKS};
 use oxide_dsp::sample::AudioSample;
@@ -13,6 +14,12 @@ use std::sync::{
 };
 
 const COMMAND_CAPACITY: usize = 64;
+
+#[derive(Default)]
+pub struct PlaylistStart {
+    pub audio: PlaylistAudio,
+    pub step: usize,
+}
 
 /// Small, allocation-free messages applied in FIFO order at audio callback boundaries.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +51,7 @@ pub struct Playback {
     commands: HeapProd<PlaybackCommand>,
     sample_rate: u32,
     step_count: usize,
+    playlist_bpm: Option<f64>,
     position_steps: Arc<AtomicU32>,
     peaks: Arc<[AtomicU32; TRACKS + 2]>,
 }
@@ -57,13 +65,13 @@ impl Playback {
         }
         match &command {
             PlaybackCommand::SetState { bpm, volume, .. } => {
-                oxide_core::sequencer::Transport::new(self.sample_rate, *bpm)?;
+                self.validate_bpm(*bpm)?;
                 if !volume.is_finite() || !(0.0..=1.0).contains(volume) {
                     return Err("Volume must be between 0 and 1".into());
                 }
             }
             PlaybackCommand::SetBpm(bpm) => {
-                oxide_core::sequencer::Transport::new(self.sample_rate, *bpm)?;
+                self.validate_bpm(*bpm)?;
             }
             PlaybackCommand::SeekStep(step) if *step >= self.step_count => {
                 return Err(format!("Expected step between 0 and {}", self.step_count - 1).into());
@@ -73,6 +81,18 @@ impl Playback {
         self.commands
             .try_push(command)
             .map_err(|_| "Playback command queue is full; retry later".into())
+    }
+
+    fn validate_bpm(&self, bpm: f64) -> Result<()> {
+        if self.playlist_bpm.is_some_and(|initial| initial != bpm) {
+            return Err("Restart Playlist playback to change tempo".into());
+        }
+        oxide_core::sequencer::Transport::new(self.sample_rate, bpm)?;
+        Ok(())
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.step_count
     }
 
     /// Musical position reported by the audio callback, in continuous steps.
@@ -98,6 +118,7 @@ impl Playback {
                 }))
             },
             volume,
+            None,
         )
     }
 
@@ -120,15 +141,42 @@ impl Playback {
         device_name: Option<&str>,
         volume: f32,
     ) -> Result<Self> {
+        Self::start_playlist(
+            samples,
+            pattern,
+            arrangement,
+            PlaylistStart::default(),
+            bpm,
+            device_name,
+            volume,
+        )
+    }
+
+    pub fn start_playlist(
+        samples: [AudioSample; TRACKS],
+        pattern: Pattern,
+        mut arrangement: Vec<PlaybackBar>,
+        playlist: PlaylistStart,
+        bpm: f64,
+        device_name: Option<&str>,
+        volume: f32,
+    ) -> Result<Self> {
         for sample in &samples {
             sample.validate()?;
         }
         // Validate tempo before device enumeration.
         oxide_core::sequencer::Transport::new(48000, bpm)?;
+        let playlist_bpm = (!playlist.audio.is_empty()).then_some(bpm);
         Self::start_source(
             device_name,
             move |rate| {
+                playlist
+                    .audio
+                    .extend_arrangement(&mut arrangement, rate, bpm)?;
                 let mut renderer = PatternRenderer::new(samples, pattern, rate, bpm, volume)?;
+                renderer.set_playlist(playlist.audio);
+                let step = playlist.step.min(sequence_step_count(&arrangement) - 1);
+                renderer.seek_sequence_step(step, &arrangement)?;
                 renderer.play();
                 Ok(Source::Pattern {
                     renderer: Box::new(renderer),
@@ -136,6 +184,7 @@ impl Playback {
                 })
             },
             volume,
+            playlist_bpm,
         )
     }
 
@@ -143,6 +192,7 @@ impl Playback {
         device_name: Option<&str>,
         create: impl FnOnce(u32) -> Result<Source>,
         volume: f32,
+        playlist_bpm: Option<f64>,
     ) -> Result<Self> {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err("Volume must be between 0 and 1".into());
@@ -206,6 +256,7 @@ impl Playback {
             commands,
             sample_rate: config.sample_rate.0,
             step_count,
+            playlist_bpm,
             position_steps,
             peaks,
         })
