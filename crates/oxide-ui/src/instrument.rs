@@ -4,9 +4,34 @@ use super::*;
 use egui::Color32;
 use oxide_core::project::{NamedPattern, MAX_NAMED_PATTERNS, MAX_PATTERN_NAME_BYTES};
 
-pub(super) struct NewPattern {
-    name: String,
-    focus_name: bool,
+pub(super) enum PatternDialog {
+    Name {
+        action: PatternNameAction,
+        name: String,
+        focus_name: bool,
+    },
+    Remove {
+        pattern_id: u64,
+        name: String,
+        linked_bars: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PatternNameAction {
+    Create,
+    Duplicate(Option<u64>),
+    Rename(u64),
+}
+
+impl PatternDialog {
+    fn name(action: PatternNameAction, name: String) -> Self {
+        Self::Name {
+            action,
+            name,
+            focus_name: true,
+        }
+    }
 }
 
 const INK: Color32 = Color32::from_rgb(43, 45, 44);
@@ -244,7 +269,11 @@ impl Workspace {
         }
     }
 
-    fn create_pattern(&mut self, name: String) -> bool {
+    fn save_pattern_name(&mut self, action: PatternNameAction, name: String) -> bool {
+        if let PatternNameAction::Rename(pattern_id) = action {
+            return self.edit(&[EditCommand::RenamePattern { pattern_id, name }]);
+        }
+
         let patterns = &self.session.editor.project().patterns;
         // A free ID exists within this range even when projects use arbitrary IDs.
         let Some(pattern_id) = (1..=patterns.len() as u64 + 1)
@@ -253,11 +282,19 @@ impl Workspace {
             self.notice("Could not assign an ID to the new pattern.", true);
             return false;
         };
-        if self.edit(&[EditCommand::AddPattern {
-            pattern_id,
-            name,
-            pattern: Pattern::default(),
-        }]) {
+        let command = match action {
+            PatternNameAction::Duplicate(source_pattern_id) => EditCommand::DuplicatePattern {
+                source_pattern_id,
+                pattern_id,
+                name,
+            },
+            _ => EditCommand::AddPattern {
+                pattern_id,
+                name,
+                pattern: Pattern::default(),
+            },
+        };
+        if self.edit(&[command]) {
             self.select_pattern(Some(pattern_id));
             return true;
         }
@@ -322,64 +359,151 @@ impl Workspace {
                 self.pattern_search.clear();
             }
             response.response.on_hover_text(self.rack_pattern_name());
-            let can_create = self.session.editor.project().patterns.len() < MAX_NAMED_PATTERNS;
+            self.pattern_actions(ui);
+        });
+        self.select_pattern(selected);
+    }
+
+    fn pattern_actions(&mut self, ui: &mut egui::Ui) {
+        let project = self.session.editor.project();
+        let can_create = project.patterns.len() < MAX_NAMED_PATTERNS;
+        let mut dialog = None;
+        ui.menu_button("Pattern…", |ui| {
             if ui
                 .add_enabled(can_create, egui::Button::new("New pattern…"))
                 .on_disabled_hover_text("This project has reached the named pattern limit.")
                 .clicked()
             {
-                self.new_pattern = Some(NewPattern {
-                    name: String::new(),
-                    focus_name: true,
-                });
+                dialog = Some(PatternDialog::name(PatternNameAction::Create, String::new()));
+            }
+            if ui
+                .add_enabled(can_create, egui::Button::new("Duplicate…"))
+                .on_disabled_hover_text("This project has reached the named pattern limit.")
+                .clicked()
+            {
+                let copy_name = format!("{} copy", self.rack_pattern_name());
+                dialog = Some(PatternDialog::name(
+                    PatternNameAction::Duplicate(self.selected_pattern),
+                    if copy_name.len() <= MAX_PATTERN_NAME_BYTES {
+                        copy_name
+                    } else {
+                        String::new()
+                    },
+                ));
+            }
+            if let Some(pattern) = self.named_pattern() {
+                if ui.button("Rename…").clicked() {
+                    dialog = Some(PatternDialog::name(
+                        PatternNameAction::Rename(pattern.id),
+                        pattern.name.clone(),
+                    ));
+                }
+                if ui.button("Delete…").clicked() {
+                    let linked_bars = project
+                        .arrangement
+                        .iter()
+                        .filter(|bar| matches!(bar, ArrangementBar::Pattern { pattern_id } if *pattern_id == pattern.id))
+                        .count();
+                    dialog = Some(PatternDialog::Remove {
+                        pattern_id: pattern.id,
+                        name: pattern.name.clone(),
+                        linked_bars,
+                    });
+                }
+            }
+            if dialog.is_some() {
+                ui.close();
             }
         });
-        self.select_pattern(selected);
+        if dialog.is_some() {
+            self.pattern_dialog = dialog;
+        }
     }
 
-    pub(super) fn new_pattern_dialog(&mut self, ctx: &egui::Context) {
-        let Some(draft) = self.new_pattern.as_mut() else {
+    pub(super) fn show_pattern_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.pattern_dialog.take() else {
             return;
         };
         let mut cancel = false;
-        let mut create = false;
-        let dialog = egui::Modal::new(egui::Id::new("new-rack-pattern")).show(ctx, |ui| {
+        let mut submit = false;
+        let dialog = egui::Modal::new(egui::Id::new("rack-pattern-dialog")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.heading("New pattern");
-            let label = ui.label("Pattern name");
-            let input = ui
-                .add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY))
-                .labelled_by(label.id);
-            if std::mem::take(&mut draft.focus_name) {
-                input.request_focus();
-            }
-            let trimmed = draft.name.trim();
-            let too_long = trimmed.len() > MAX_PATTERN_NAME_BYTES;
-            let valid = !trimmed.is_empty() && !too_long;
-            if too_long {
-                ui.label(
-                    RichText::new(format!(
-                        "Use a name up to {MAX_PATTERN_NAME_BYTES} UTF-8 bytes."
-                    ))
-                    .color(COPPER),
-                );
-            }
+            let (button, valid) = match &mut draft {
+                PatternDialog::Name {
+                    action,
+                    name,
+                    focus_name,
+                } => {
+                    let (title, button) = match action {
+                        PatternNameAction::Create => ("New pattern", "Create"),
+                        PatternNameAction::Duplicate(_) => ("Duplicate pattern", "Duplicate"),
+                        PatternNameAction::Rename(_) => ("Rename pattern", "Rename"),
+                    };
+                    ui.heading(title);
+                    let label = ui.label("Pattern name");
+                    let input = ui
+                        .add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
+                        .labelled_by(label.id);
+                    if std::mem::take(focus_name) {
+                        input.request_focus();
+                    }
+                    let trimmed = name.trim();
+                    let too_long = trimmed.len() > MAX_PATTERN_NAME_BYTES;
+                    if too_long {
+                        ui.label(
+                            RichText::new(format!(
+                                "Use a name up to {MAX_PATTERN_NAME_BYTES} UTF-8 bytes."
+                            ))
+                            .color(COPPER),
+                        );
+                    }
+                    let valid = !trimmed.is_empty()
+                        && !too_long
+                        && (!matches!(action, PatternNameAction::Rename(_))
+                            || trimmed != self.rack_pattern_name());
+                    submit = valid
+                        && input.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    (button, valid)
+                }
+                PatternDialog::Remove {
+                    name, linked_bars, ..
+                } => {
+                    ui.heading("Delete pattern?");
+                    ui.label(egui::RichText::new(name.as_str()).strong());
+                    match *linked_bars {
+                        0 => {}
+                        1 => {
+                            ui.label("The linked bar will become an independent variation.");
+                        }
+                        count => {
+                            ui.label(format!(
+                                "{count} linked bars will become independent variations."
+                            ));
+                        }
+                    }
+                    ("Delete", true)
+                }
+            };
             ui.horizontal(|ui| {
                 cancel = ui.button("Cancel").clicked();
-                create = ui.add_enabled(valid, egui::Button::new("Create")).clicked();
+                submit |= ui.add_enabled(valid, egui::Button::new(button)).clicked();
             });
-            create |= valid
-                && input.lost_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Enter));
         });
-        if create {
-            let name = draft.name.trim().to_owned();
-            if self.create_pattern(name) {
-                self.new_pattern = None;
+        if submit {
+            match draft {
+                PatternDialog::Name { action, name, .. } => {
+                    self.save_pattern_name(action, name.trim().to_owned());
+                }
+                PatternDialog::Remove { pattern_id, .. } => {
+                    self.edit(&[EditCommand::RemovePatternAndKeepBars { pattern_id }]);
+                }
             }
+            return;
         } else if cancel || dialog.should_close() {
-            self.new_pattern = None;
+            return;
         }
+        self.pattern_dialog = Some(draft);
     }
 
     pub(super) fn rack(&mut self, ui: &mut egui::Ui) {
@@ -1064,7 +1188,7 @@ mod pattern_tests {
         let ctx = egui::Context::default();
         let mut workspace = Workspace::new(Session::open(None).unwrap(), &ctx).unwrap();
         let main = workspace.rack_pattern().clone();
-        assert!(workspace.create_pattern("Verse".into()));
+        assert!(workspace.save_pattern_name(PatternNameAction::Create, "Verse".into()));
         let verse = workspace.selected_pattern.unwrap();
         assert_eq!(workspace.velocity, 0);
         assert!(workspace.edit(&[workspace.step_command(0, 0, 75)]));

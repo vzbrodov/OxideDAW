@@ -435,6 +435,69 @@ fn named_pattern_edits_update_every_linked_bar_after_reopening() {
     assert_eq!(left_hits, [(0, 0.25), (32000, 0.25)]);
 }
 
+#[test]
+fn pattern_management_preserves_linked_audio_and_saves_independent_copies() {
+    let fixture = Fixture::new();
+    fixture.wave();
+    let path = fixture.0.join("beat.oxide.json");
+    let mut project = Project {
+        bpm: 120.0,
+        sample_rate: 8000,
+        ..Project::default()
+    };
+    project.tracks[0].sample = Some("sample.wav".into());
+    project.pattern.set(0, 0, 97).unwrap();
+    project.save_new(&path).unwrap();
+
+    let result = fixture.edit(concat!(
+        r#"[{"command":"duplicate_pattern","pattern_id":42,"name":"Verse"},"#,
+        r#"{"command":"insert_bar","index":0,"bar":{"type":"pattern","pattern_id":42}},"#,
+        r#"{"command":"insert_bar","index":1,"bar":{"type":"rest"}},"#,
+        r#"{"command":"insert_bar","index":2,"bar":{"type":"pattern","pattern_id":42}}]"#,
+        "\nsave\nquit\n",
+    ));
+    assert!(result.status.success(), "{:?}", result);
+    let linked = Project::load(&path).unwrap();
+    let result = fixture.run(&["project-export", "beat.oxide.json", "linked.wav"]);
+    assert!(result.status.success(), "{:?}", result);
+
+    let result = fixture.edit(concat!(
+        r#"[{"command":"duplicate_pattern","source_pattern_id":42,"pattern_id":43,"name":"Copy"},"#,
+        r#"{"command":"rename_pattern","pattern_id":43,"name":"Chorus"},"#,
+        r#"{"command":"set_pattern_step","pattern_id":43,"track_id":1,"step":0,"velocity":20},"#,
+        r#"{"command":"remove_pattern_and_keep_bars","pattern_id":42}]"#,
+        "\nundo\nsave\nquit\n",
+    ));
+    assert!(result.status.success(), "{:?}", result);
+    assert_eq!(Project::load(&path).unwrap(), linked);
+
+    let result = fixture.edit(concat!(
+        r#"[{"command":"duplicate_pattern","source_pattern_id":42,"pattern_id":43,"name":"Chorus"},"#,
+        r#"{"command":"set_pattern_step","pattern_id":43,"track_id":1,"step":0,"velocity":20},"#,
+        r#"{"command":"remove_pattern_and_keep_bars","pattern_id":42}]"#,
+        "\nundo\nredo\nsave\nquit\n",
+    ));
+    assert!(result.status.success(), "{:?}", result);
+    let saved = Project::load(&path).unwrap();
+    assert_eq!(saved.patterns.len(), 1);
+    assert_eq!(saved.patterns[0].id, 43);
+    assert_eq!(saved.patterns[0].name, "Chorus");
+    assert_eq!(saved.patterns[0].pattern.get(0, 0), Some(20));
+    let variation = ArrangementBar::Variation {
+        pattern: project.pattern,
+    };
+    assert_eq!(
+        saved.arrangement,
+        [variation.clone(), ArrangementBar::Rest {}, variation]
+    );
+    let result = fixture.run(&["project-export", "beat.oxide.json", "detached.wav"]);
+    assert!(result.status.success(), "{:?}", result);
+    assert_eq!(
+        fs::read(fixture.0.join("linked.wav")).unwrap(),
+        fs::read(fixture.0.join("detached.wav")).unwrap()
+    );
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);

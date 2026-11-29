@@ -49,7 +49,12 @@ transport shows the pattern or arrangement selected for playback.
 
 **Rhythm panel.** Four channels and sixteen steps, grouped into four beats.
 Use the searchable selector in the panel header to choose the main pattern
-or a named pattern. **New pattern…** creates and selects a blank one-bar pattern.
+or a named pattern. Open **Pattern…** to create a blank pattern or duplicate the
+selected pattern. A duplicate starts with the same steps and velocities and is
+selected for editing. The menu also lets you rename or delete named patterns.
+Deleting a pattern converts its linked arrangement bars into independent
+variations with the same steps and velocities. Undo restores the pattern and its
+links together.
 Click a pad to toggle velocity 0/100; right-click to select without changing it.
 The **Pattern** tab loops the selected pattern. Switching patterns in this tab
 stops playback. The ruler above the pads seeks within the current bar.

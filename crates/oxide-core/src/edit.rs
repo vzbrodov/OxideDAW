@@ -40,6 +40,11 @@ pub enum EditCommand {
         #[serde(default)]
         pattern: Pattern,
     },
+    DuplicatePattern {
+        source_pattern_id: Option<u64>,
+        pattern_id: u64,
+        name: String,
+    },
     SetPatternStep {
         pattern_id: u64,
         track_id: u64,
@@ -51,6 +56,9 @@ pub enum EditCommand {
         name: String,
     },
     RemovePattern {
+        pattern_id: u64,
+    },
+    RemovePatternAndKeepBars {
         pattern_id: u64,
     },
 }
@@ -122,6 +130,21 @@ impl ProjectEditor {
                         pattern: pattern.clone(),
                     });
                 }
+                EditCommand::DuplicatePattern {
+                    source_pattern_id,
+                    pattern_id,
+                    name,
+                } => {
+                    let pattern = match source_pattern_id {
+                        Some(id) => &candidate.patterns[pattern_index(&candidate, *id)?].pattern,
+                        None => &candidate.pattern,
+                    };
+                    candidate.patterns.push(NamedPattern {
+                        id: *pattern_id,
+                        name: name.clone(),
+                        pattern: pattern.clone(),
+                    });
+                }
                 EditCommand::SetPatternStep {
                     pattern_id,
                     track_id,
@@ -141,6 +164,24 @@ impl ProjectEditor {
                 EditCommand::RemovePattern { pattern_id } => {
                     let index = pattern_index(&candidate, *pattern_id)?;
                     candidate.patterns.remove(index);
+                }
+                EditCommand::RemovePatternAndKeepBars { pattern_id } => {
+                    let index = pattern_index(&candidate, *pattern_id)?;
+                    let pattern = candidate.patterns.remove(index).pattern;
+                    let mut detached = false;
+                    for bar in &mut candidate.arrangement {
+                        if matches!(bar, ArrangementBar::Pattern { pattern_id: id } if id == pattern_id)
+                        {
+                            *bar = ArrangementBar::Variation {
+                                pattern: pattern.clone(),
+                            };
+                            detached = true;
+                        }
+                    }
+                    // Independent variations occupy more space in the saved project.
+                    if detached {
+                        candidate.to_json()?;
+                    }
                 }
             }
             candidate.validate()?;
@@ -195,6 +236,27 @@ fn pattern_index(project: &Project, id: u64) -> ProjectResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_pattern_cannot_expand_a_project_past_the_save_limit() {
+        let project = Project {
+            patterns: vec![NamedPattern {
+                id: 42,
+                name: "Verse".into(),
+                pattern: Pattern::default(),
+            }],
+            arrangement: vec![ArrangementBar::Pattern { pattern_id: 42 }; 32_768],
+            ..Project::default()
+        };
+        assert!(project.to_json().is_ok());
+        let mut editor = ProjectEditor::new(project.clone()).unwrap();
+        let error = editor
+            .apply_batch(&[EditCommand::RemovePatternAndKeepBars { pattern_id: 42 }])
+            .unwrap_err();
+        assert!(error.to_string().contains("16 MiB size limit"));
+        assert_eq!(editor.project(), &project);
+        assert!(!editor.undo());
+    }
 
     #[test]
     fn insert_bar_checks_position_before_changing_project_or_history() {

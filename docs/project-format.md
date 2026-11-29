@@ -94,9 +94,11 @@ session-local and capped at 128 actions.
 | `set_arrangement` | `bars` (the complete ordered list, or `[]` for single-pattern export) |
 | `insert_bar` | `index` (zero-based), `bar` (any arrangement bar). Inserts before the given index and shifts later bars right. The bar count is the append index. |
 | `add_pattern` | Unused nonzero `pattern_id`, `name`, and optional `pattern` (a blank grid by default). Supply a grid to copy an existing pattern. |
+| `duplicate_pattern` | `source_pattern_id` (omit or use `null` for the main pattern), unused nonzero `pattern_id`, and `name`. Copies the source grid without changing the arrangement. |
 | `set_pattern_step` | `pattern_id`, `track_id`, zero-based `step` (0..15), `velocity` (0..127) |
 | `rename_pattern` | `pattern_id`, `name` |
 | `remove_pattern` | `pattern_id`. Replace or remove its arrangement bars before deleting it. |
+| `remove_pattern_and_keep_bars` | `pattern_id`. Replaces every link to the deleted pattern with an independent variation in the same bar. Undo restores the pattern and all its links in one action. |
 
 For example: `{"command":"set_step","track_id":1,"step":0,"velocity":100}`.
 

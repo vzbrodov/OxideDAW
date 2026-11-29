@@ -17,6 +17,22 @@ const MAX_PROJECT_BYTES: usize = 16 * 1024 * 1024;
 const PROJECT_TOO_LARGE: &str = "Project JSON exceeds the 16 MiB size limit";
 pub type ProjectResult<T> = Result<T, Box<dyn Error>>;
 
+#[derive(Default)]
+struct ProjectJson(Vec<u8>);
+
+impl Write for ProjectJson {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_PROJECT_BYTES - self.0.len() {
+            return Err(std::io::Error::other(PROJECT_TOO_LARGE));
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
@@ -174,11 +190,10 @@ impl Project {
 
     pub fn to_json(&self) -> ProjectResult<String> {
         self.validate()?;
-        let json = serde_json::to_string_pretty(self)? + "\n";
-        if json.len() > MAX_PROJECT_BYTES {
-            return Err(PROJECT_TOO_LARGE.into());
-        }
-        Ok(json)
+        let mut json = ProjectJson::default();
+        serde_json::to_writer_pretty(&mut json, self)?;
+        json.write_all(b"\n")?;
+        Ok(String::from_utf8(json.0)?)
     }
 
     /// Missing media does not prevent loading the musical document.

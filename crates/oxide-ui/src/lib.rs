@@ -75,7 +75,7 @@ struct Workspace {
     selected_bar: usize,
     playback_bars: Vec<PlaybackBar>,
     selected_pattern: Option<u64>,
-    new_pattern: Option<instrument::NewPattern>,
+    pattern_dialog: Option<instrument::PatternDialog>,
     pattern_search: String,
     selected: usize,
     selected_step: usize,
@@ -124,7 +124,7 @@ impl Workspace {
             selected_bar: 0,
             playback_bars: Vec::new(),
             selected_pattern: None,
-            new_pattern: None,
+            pattern_dialog: None,
             pattern_search: String::new(),
             selected: 0,
             selected_step: 0,
@@ -510,7 +510,7 @@ impl Workspace {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.file_action.is_some()
-            || self.new_pattern.is_some()
+            || self.pattern_dialog.is_some()
             || self.confirm_close
             || self
                 .recovery
@@ -649,7 +649,7 @@ impl eframe::App for Workspace {
                 self.notice("Wait for WAV export to finish before closing.", false);
             } else if self.session.dirty() && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.new_pattern = None;
+                self.pattern_dialog = None;
                 self.confirm_close = true;
             } else if let Some(recovery) = self.recovery.as_ref() {
                 if let Err(error) = recovery.finish() {
@@ -725,7 +725,7 @@ impl eframe::App for Workspace {
             self.save(ctx, false);
         }
         self.dialogs(ctx);
-        self.new_pattern_dialog(ctx);
+        self.show_pattern_dialog(ctx);
         self.recovery_dialog(ctx);
         if !ctx.input(|i| i.viewport().close_requested()) {
             if let Some(recovery) = self.recovery.as_mut() {
