@@ -13,7 +13,7 @@ pub(super) enum PatternDialog {
     Remove {
         pattern_id: u64,
         name: String,
-        linked_bars: usize,
+        linked_instances: usize,
     },
 }
 
@@ -399,15 +399,17 @@ impl Workspace {
                     ));
                 }
                 if ui.button("Delete…").clicked() {
-                    let linked_bars = project
-                        .arrangement
-                        .iter()
-                        .filter(|bar| matches!(bar, ArrangementBar::Pattern { pattern_id } if *pattern_id == pattern.id))
+                    let clip_sources = project.pattern_timeline.iter().flat_map(|timeline| {
+                        timeline.clips.iter().map(|clip| &clip.source)
+                    });
+                    let linked_instances = project
+                        .arrangement.iter().chain(clip_sources)
+                        .filter(|source| matches!(source, ArrangementBar::Pattern { pattern_id } if *pattern_id == pattern.id))
                         .count();
                     dialog = Some(PatternDialog::Remove {
                         pattern_id: pattern.id,
                         name: pattern.name.clone(),
-                        linked_bars,
+                        linked_instances,
                     });
                 }
             }
@@ -467,18 +469,20 @@ impl Workspace {
                     (button, valid)
                 }
                 PatternDialog::Remove {
-                    name, linked_bars, ..
+                    name,
+                    linked_instances,
+                    ..
                 } => {
                     ui.heading("Delete pattern?");
                     ui.label(egui::RichText::new(name.as_str()).strong());
-                    match *linked_bars {
+                    match *linked_instances {
                         0 => {}
                         1 => {
-                            ui.label("The linked bar will become an independent variation.");
+                            ui.label("The linked instance will become an independent variation.");
                         }
                         count => {
                             ui.label(format!(
-                                "{count} linked bars will become independent variations."
+                                "{count} linked instances will become independent variations."
                             ));
                         }
                     }

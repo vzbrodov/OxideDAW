@@ -44,10 +44,22 @@ impl Workspace {
             .constrain_to(bounds)
             .vscroll(true)
             .show(ctx, |ui| {
-                egui::CollapsingHeader::new("Edit pattern bars").show(ui, |ui| {
-                    self.pattern_controls(ui);
-                    self.arranger(ui);
-                });
+                if self.session.editor.project().pattern_timeline.is_none() {
+                    egui::CollapsingHeader::new("Edit pattern bars").show(ui, |ui| {
+                        if ui
+                            .button("Convert bars to clips")
+                            .on_hover_text("Move the existing bars onto the Playlist grid. Undo restores the bar editor.")
+                            .clicked()
+                        {
+                            if self.edit(&[EditCommand::ConvertArrangementToPatternClips {}]) {
+                                self.select_play_target(true);
+                            }
+                        } else {
+                            self.pattern_controls(ui);
+                            self.arranger(ui);
+                        }
+                    });
+                }
                 self.playlist_view(ui, allow_drop);
             });
         self.pattern_open = pattern_open;
@@ -290,7 +302,7 @@ impl Workspace {
             self.edit_bar(edit);
         }
         if let Some(step) = seek.filter(|_| self.arrangement_mode) {
-            self.send(PlaybackCommand::SeekStep(step));
+            self.seek_playlist(step);
         }
     }
 

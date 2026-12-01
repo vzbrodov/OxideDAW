@@ -199,9 +199,12 @@ impl Workspace {
                             if w::icon_button(ui, Icon::Rewind, "Return to start", false).clicked()
                             {
                                 if self.arrangement_mode {
-                                    self.playlist.cursor_step = 0;
+                                    let step =
+                                        self.playlist.loop_range.map_or(0, |range| range.start);
+                                    self.seek_playlist(step);
+                                } else {
+                                    self.send(PlaybackCommand::SeekStep(0));
                                 }
-                                self.send(PlaybackCommand::SeekStep(0));
                             }
                             if w::icon_button(ui, Icon::Stop, "Stop", false).clicked() {
                                 self.stop();
@@ -253,7 +256,7 @@ impl Workspace {
                             let position =
                                 self.playback.as_ref().map_or(0.0, Playback::position_steps);
                             let bars = self.playback.as_ref().map_or_else(
-                                || self.session.editor.project().arrangement.len().max(1),
+                                || self.session.editor.project().pattern_bar_count(),
                                 |playback| playback.step_count() / STEPS,
                             );
                             let position = if self.arrangement_mode {

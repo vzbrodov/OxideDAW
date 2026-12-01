@@ -1,7 +1,9 @@
 //! Shared control-thread editing API. One successful batch is one undo action.
 use crate::{
-    project::{AudioClip, NamedPattern, ProjectResult},
-    sequencer::{ArrangementBar, Pattern},
+    project::{
+        AudioClip, NamedPattern, PatternClip, PatternTimeline, ProjectResult, MAX_PLAYLIST_BARS,
+    },
+    sequencer::{ArrangementBar, Pattern, STEPS},
     Project,
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,18 @@ pub enum EditCommand {
     InsertBar {
         index: usize,
         bar: ArrangementBar,
+    },
+    ConvertArrangementToPatternClips {},
+    AddPatternClip {
+        clip: PatternClip,
+    },
+    MovePatternClip {
+        clip_id: u64,
+        lane: usize,
+        start_step: usize,
+    },
+    RemovePatternClip {
+        clip_id: u64,
     },
     AddPattern {
         pattern_id: u64,
@@ -75,6 +89,26 @@ pub enum EditCommand {
     SetAudioClipStretch {
         clip_id: u64,
         stretch: f64,
+    },
+    TrimAudioClip {
+        clip_id: u64,
+        start_step: usize,
+        source_in: f64,
+        source_out: Option<f64>,
+    },
+    SplitAudioClip {
+        clip_id: u64,
+        new_clip_id: u64,
+        step: usize,
+    },
+    SetAudioClipFades {
+        clip_id: u64,
+        fade_in: f64,
+        fade_out: f64,
+    },
+    SetAudioClipGain {
+        clip_id: u64,
+        gain_db: f32,
     },
     SetAudioLaneCount {
         lanes: usize,
@@ -126,8 +160,16 @@ impl ProjectEditor {
                     let track = track_index(&candidate, *track_id)?;
                     candidate.tracks[track].sample = sample.clone();
                 }
-                EditCommand::SetArrangement { bars } => candidate.arrangement.clone_from(bars),
+                EditCommand::SetArrangement { bars } => {
+                    if candidate.pattern_timeline.is_some() {
+                        return Err("Use pattern clip commands to edit this Playlist".into());
+                    }
+                    candidate.arrangement.clone_from(bars);
+                }
                 EditCommand::InsertBar { index, bar } => {
+                    if candidate.pattern_timeline.is_some() {
+                        return Err("Use pattern clip commands to edit this Playlist".into());
+                    }
                     let count = candidate.arrangement.len();
                     if *index > count {
                         return Err(format!(
@@ -136,6 +178,50 @@ impl ProjectEditor {
                         .into());
                     }
                     candidate.arrangement.insert(*index, bar.clone());
+                }
+                EditCommand::ConvertArrangementToPatternClips {} => {
+                    if candidate.pattern_timeline.is_none() {
+                        let mut bars = std::mem::take(&mut candidate.arrangement);
+                        if bars.len() > MAX_PLAYLIST_BARS {
+                            return Err("Pattern timelines support at most 4096 bars".into());
+                        }
+                        if bars.is_empty() {
+                            bars.push(ArrangementBar::Main {});
+                        }
+                        let min_bars = bars.len();
+                        let clips = bars
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, source)| !matches!(source, ArrangementBar::Rest {}))
+                            .map(|(index, source)| PatternClip {
+                                id: index as u64 + 1,
+                                lane: 0,
+                                start_step: index * STEPS,
+                                source,
+                            })
+                            .collect();
+                        candidate.pattern_timeline = Some(PatternTimeline { min_bars, clips });
+                        candidate.to_json()?;
+                    }
+                }
+                EditCommand::AddPatternClip { clip } => {
+                    pattern_timeline(&mut candidate)?.clips.push(clip.clone());
+                }
+                EditCommand::MovePatternClip {
+                    clip_id,
+                    lane,
+                    start_step,
+                } => {
+                    let timeline = pattern_timeline(&mut candidate)?;
+                    let index = pattern_clip_index(timeline, *clip_id)?;
+                    let clip = &mut timeline.clips[index];
+                    clip.lane = *lane;
+                    clip.start_step = *start_step;
+                }
+                EditCommand::RemovePatternClip { clip_id } => {
+                    let timeline = pattern_timeline(&mut candidate)?;
+                    let index = pattern_clip_index(timeline, *clip_id)?;
+                    timeline.clips.remove(index);
                 }
                 EditCommand::AddPattern {
                     pattern_id,
@@ -187,7 +273,10 @@ impl ProjectEditor {
                     let index = pattern_index(&candidate, *pattern_id)?;
                     let pattern = candidate.patterns.remove(index).pattern;
                     let mut detached = false;
-                    for bar in &mut candidate.arrangement {
+                    let sources = candidate.pattern_timeline.iter_mut().flat_map(|timeline| {
+                        timeline.clips.iter_mut().map(|clip| &mut clip.source)
+                    });
+                    for bar in candidate.arrangement.iter_mut().chain(sources) {
                         if matches!(bar, ArrangementBar::Pattern { pattern_id: id } if id == pattern_id)
                         {
                             *bar = ArrangementBar::Variation {
@@ -219,6 +308,54 @@ impl ProjectEditor {
                 EditCommand::SetAudioClipStretch { clip_id, stretch } => {
                     let index = clip_index(&candidate, *clip_id)?;
                     candidate.audio_clips[index].stretch = *stretch;
+                }
+                EditCommand::TrimAudioClip {
+                    clip_id,
+                    start_step,
+                    source_in,
+                    source_out,
+                } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    let clip = &mut candidate.audio_clips[index];
+                    clip.start_step = *start_step;
+                    clip.region.source_in = *source_in;
+                    clip.region.source_out = *source_out;
+                }
+                EditCommand::SplitAudioClip {
+                    clip_id,
+                    new_clip_id,
+                    step,
+                } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    let clip = &mut candidate.audio_clips[index];
+                    let source_step = 15.0 / (candidate.bpm * clip.stretch);
+                    let offset = step.saturating_sub(clip.start_step);
+                    let cut = clip.region.source_in + offset as f64 * source_step;
+                    if !(clip.region.source_in < cut && cut < clip.source_end()) {
+                        return Err("Split point must be inside the audio clip".into());
+                    }
+                    let mut right = clip.clone();
+                    right.id = *new_clip_id;
+                    right.start_step = *step;
+                    right.region.source_in = cut;
+                    right.region.fade_in = 0.0;
+                    clip.region.source_out = Some(cut);
+                    clip.region.fade_out = 0.0;
+                    candidate.audio_clips.insert(index + 1, right);
+                }
+                EditCommand::SetAudioClipFades {
+                    clip_id,
+                    fade_in,
+                    fade_out,
+                } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    let region = &mut candidate.audio_clips[index].region;
+                    region.fade_in = *fade_in;
+                    region.fade_out = *fade_out;
+                }
+                EditCommand::SetAudioClipGain { clip_id, gain_db } => {
+                    let index = clip_index(&candidate, *clip_id)?;
+                    candidate.audio_clips[index].region.gain_db = *gain_db;
                 }
                 EditCommand::SetAudioLaneCount { lanes } => candidate.audio_lanes = *lanes,
             }
@@ -277,6 +414,21 @@ fn clip_index(project: &Project, id: u64) -> ProjectResult<usize> {
         .iter()
         .position(|clip| clip.id == id)
         .ok_or_else(|| format!("Unknown audio clip ID: {id}").into())
+}
+
+fn pattern_timeline(project: &mut Project) -> ProjectResult<&mut PatternTimeline> {
+    project
+        .pattern_timeline
+        .as_mut()
+        .ok_or_else(|| "Convert pattern bars before editing pattern clips".into())
+}
+
+fn pattern_clip_index(timeline: &PatternTimeline, id: u64) -> ProjectResult<usize> {
+    timeline
+        .clips
+        .iter()
+        .position(|clip| clip.id == id)
+        .ok_or_else(|| format!("Unknown pattern clip ID {id}").into())
 }
 
 #[cfg(test)]

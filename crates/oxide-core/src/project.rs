@@ -1,5 +1,7 @@
 //! Versioned project documents. File I/O and validation belong on the control thread.
-use crate::sequencer::{ArrangementBar, Pattern, PlaybackBar, Transport, STEPS, TRACKS};
+use crate::sequencer::{
+    ArrangementBar, Pattern, PlaybackBar, Transport, PATTERN_LANES, STEPS, TRACKS,
+};
 use crate::storage::{parent_directory, write_file};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,14 +12,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 6;
 pub const MAX_NAMED_PATTERNS: usize = 256;
 pub const MAX_PATTERN_NAME_BYTES: usize = 128;
 pub const MAX_AUDIO_CLIPS: usize = 256;
 pub const MAX_AUDIO_LANES: usize = 64;
 pub const MIN_CLIP_STRETCH: f64 = 0.125;
 pub const MAX_CLIP_STRETCH: f64 = 8.0;
-pub const MAX_CLIP_START_STEP: usize = 4096 * STEPS - 1;
+pub const MIN_CLIP_GAIN_DB: f32 = -60.0;
+pub const MAX_CLIP_GAIN_DB: f32 = 12.0;
+pub const MAX_PLAYLIST_BARS: usize = 4096;
+pub const MAX_CLIP_START_STEP: usize = MAX_PLAYLIST_BARS * STEPS - 1;
 const MAX_PROJECT_BYTES: usize = 16 * 1024 * 1024;
 const PROJECT_TOO_LARGE: &str = "Project JSON exceeds the 16 MiB size limit";
 pub type ProjectResult<T> = Result<T, Box<dyn Error>>;
@@ -57,6 +62,44 @@ pub struct NamedPattern {
     pub pattern: Pattern,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternClip {
+    pub id: u64,
+    pub lane: usize,
+    pub start_step: usize,
+    pub source: ArrangementBar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternTimeline {
+    /// Preserve the sequence length, including any trailing rests after conversion.
+    pub min_bars: usize,
+    pub clips: Vec<PatternClip>,
+}
+
+impl PatternTimeline {
+    pub fn bar_count(&self) -> usize {
+        self.clips
+            .iter()
+            .map(|clip| clip.start_step.saturating_add(STEPS).div_ceil(STEPS))
+            .max()
+            .unwrap_or(0)
+            .max(self.min_bars)
+    }
+
+    pub fn can_place(&self, lane: usize, start_step: usize, moving: Option<u64>) -> bool {
+        lane < PATTERN_LANES
+            && start_step <= MAX_PLAYLIST_BARS * STEPS - STEPS
+            && self.clips.iter().all(|clip| {
+                clip.lane != lane
+                    || Some(clip.id) == moving
+                    || clip.start_step.abs_diff(start_step) >= STEPS
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioClip {
@@ -68,6 +111,34 @@ pub struct AudioClip {
     pub duration_seconds: f64,
     #[serde(default = "default_stretch")]
     pub stretch: f64,
+    #[serde(default, skip_serializing_if = "ClipRegion::is_default")]
+    pub region: ClipRegion,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipRegion {
+    pub source_in: f64,
+    pub source_out: Option<f64>,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub gain_db: f32,
+}
+
+impl ClipRegion {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl AudioClip {
+    pub fn source_end(&self) -> f64 {
+        self.region.source_out.unwrap_or(self.duration_seconds)
+    }
+
+    pub fn playback_seconds(&self) -> f64 {
+        (self.source_end() - self.region.source_in) * self.stretch
+    }
 }
 
 fn default_stretch() -> f64 {
@@ -95,6 +166,8 @@ pub struct Project {
     /// Empty uses the main pattern by itself.
     #[serde(default)]
     pub arrangement: Vec<ArrangementBar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_timeline: Option<PatternTimeline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_clips: Vec<AudioClip>,
     #[serde(default = "default_audio_lanes")]
@@ -117,6 +190,7 @@ impl Default for Project {
             pattern: Pattern::default(),
             patterns: Vec::new(),
             arrangement: Vec::new(),
+            pattern_timeline: None,
             audio_clips: Vec::new(),
             audio_lanes: default_audio_lanes(),
         }
@@ -124,6 +198,12 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn pattern_bar_count(&self) -> usize {
+        self.pattern_timeline
+            .as_ref()
+            .map_or_else(|| self.arrangement.len().max(1), PatternTimeline::bar_count)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.format_version != FORMAT_VERSION {
             return Err("Unsupported project format version");
@@ -171,6 +251,44 @@ impl Project {
                 }
             }
         }
+        if let Some(timeline) = &self.pattern_timeline {
+            if !self.arrangement.is_empty() {
+                return Err("Pattern clips and pattern bars cannot coexist");
+            }
+            if !(1..=MAX_PLAYLIST_BARS).contains(&timeline.min_bars)
+                || timeline.clips.len() > PATTERN_LANES * MAX_PLAYLIST_BARS
+            {
+                return Err("Pattern timeline exceeds the 4096 bar limit");
+            }
+            let mut clip_ids = HashSet::with_capacity(timeline.clips.len());
+            let mut positions = Vec::with_capacity(timeline.clips.len());
+            for clip in &timeline.clips {
+                if clip.id == 0 || !clip_ids.insert(clip.id) {
+                    return Err("Pattern clip IDs must be nonzero and unique");
+                }
+                if clip.lane >= PATTERN_LANES || clip.start_step > MAX_PLAYLIST_BARS * STEPS - STEPS
+                {
+                    return Err("Pattern clip position is outside the Playlist");
+                }
+                match &clip.source {
+                    ArrangementBar::Rest {} => {
+                        return Err("Pattern clips require a pattern source")
+                    }
+                    ArrangementBar::Pattern { pattern_id } if !ids.contains(pattern_id) => {
+                        return Err("Pattern clip references an unknown pattern ID")
+                    }
+                    _ => {}
+                }
+                positions.push((clip.lane, clip.start_step));
+            }
+            positions.sort_unstable();
+            if positions
+                .windows(2)
+                .any(|pair| pair[0].0 == pair[1].0 && pair[1].1 - pair[0].1 < STEPS)
+            {
+                return Err("Pattern clips cannot overlap in the same lane");
+            }
+        }
         if self.audio_clips.len() > MAX_AUDIO_CLIPS {
             return Err("Project may contain at most 256 audio clips");
         }
@@ -194,6 +312,24 @@ impl Project {
             if !(MIN_CLIP_STRETCH..=MAX_CLIP_STRETCH).contains(&clip.stretch) {
                 return Err("Audio clip stretch must be between 0.125 and 8");
             }
+            let start = clip.region.source_in;
+            let end = clip.source_end();
+            if !start.is_finite()
+                || !(0.0..end).contains(&start)
+                || !end.is_finite()
+                || end > clip.duration_seconds
+            {
+                return Err("Audio clip trim must lie inside the source");
+            }
+            if [clip.region.fade_in, clip.region.fade_out]
+                .into_iter()
+                .any(|fade| !fade.is_finite() || fade < 0.0)
+            {
+                return Err("Audio clip fades must be nonnegative and finite");
+            }
+            if !(MIN_CLIP_GAIN_DB..=MAX_CLIP_GAIN_DB).contains(&clip.region.gain_db) {
+                return Err("Audio clip gain must be between -60 and +12 dB");
+            }
         }
         Ok(())
     }
@@ -201,6 +337,36 @@ impl Project {
     /// Prepare self-contained bars for the shared live and offline renderer.
     pub fn playback_bars(&self) -> ProjectResult<Vec<PlaybackBar>> {
         let patterns: HashMap<_, _> = self.patterns.iter().map(|p| (p.id, &p.pattern)).collect();
+        if let Some(timeline) = &self.pattern_timeline {
+            self.validate()?;
+            let mut bars = vec![PlaybackBar::Rest {}; timeline.bar_count()];
+            for clip in &timeline.clips {
+                let source = match &clip.source {
+                    ArrangementBar::Main {} => &self.pattern,
+                    ArrangementBar::Variation { pattern } => pattern,
+                    ArrangementBar::Pattern { pattern_id } => patterns
+                        .get(pattern_id)
+                        .ok_or("Pattern clip references an unknown pattern ID")?,
+                    ArrangementBar::Rest {} => continue,
+                };
+                for source_step in 0..STEPS {
+                    let step = clip.start_step + source_step;
+                    let bar = &mut bars[step / STEPS];
+                    if matches!(bar, PlaybackBar::Rest {}) {
+                        *bar = PlaybackBar::Layers {
+                            patterns: Box::new(std::array::from_fn(|_| Pattern::default())),
+                        };
+                    }
+                    if let PlaybackBar::Layers { patterns } = bar {
+                        for track in 0..TRACKS {
+                            let velocity = source.get(track, source_step).unwrap_or(0);
+                            patterns[clip.lane].set(track, step % STEPS, velocity)?;
+                        }
+                    }
+                }
+            }
+            return Ok(bars);
+        }
         self.arrangement
             .iter()
             .map(|bar| {
@@ -238,9 +404,22 @@ impl Project {
         {
             return Err("Project contains features unavailable in its format version".into());
         }
-        if matches!(project.format_version, 1..=3) {
-            if !project.audio_clips.is_empty() || project.audio_lanes != default_audio_lanes() {
-                return Err("Audio clips and custom lanes require project format v4".into());
+        if matches!(project.format_version, 1..=3)
+            && (!project.audio_clips.is_empty() || project.audio_lanes != default_audio_lanes())
+        {
+            return Err("Audio clips and custom lanes require project format v4".into());
+        }
+        if matches!(project.format_version, 1..=4)
+            && project
+                .audio_clips
+                .iter()
+                .any(|clip| !clip.region.is_default())
+        {
+            return Err("Audio clip regions require project format v5".into());
+        }
+        if matches!(project.format_version, 1..=5) {
+            if project.pattern_timeline.is_some() {
+                return Err("Pattern clips require project format v6".into());
             }
             project.format_version = FORMAT_VERSION;
         }
@@ -429,16 +608,26 @@ mod tests {
             start_step: MAX_CLIP_START_STEP,
             duration_seconds: 2.5,
             stretch: 1.0,
+            region: ClipRegion::default(),
         };
         json["audio_clips"] = serde_json::json!([clip]);
         assert!(Project::from_json(&json.to_string()).is_err());
-        json["format_version"] = serde_json::json!(FORMAT_VERSION);
+        json["format_version"] = serde_json::json!(4);
         assert_eq!(
             Project::from_json(&json.to_string())
                 .unwrap()
                 .audio_clips
                 .as_slice(),
             std::slice::from_ref(&clip)
+        );
+        json["audio_clips"][0]["region"] = serde_json::json!({"source_in":0.25});
+        assert!(Project::from_json(&json.to_string()).is_err());
+        json["format_version"] = serde_json::json!(FORMAT_VERSION);
+        assert_eq!(
+            Project::from_json(&json.to_string()).unwrap().audio_clips[0]
+                .region
+                .source_in,
+            0.25
         );
 
         let mut project = Project {

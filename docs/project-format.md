@@ -1,11 +1,11 @@
-# Project format v4
+# Project format v6
 
 OxideDAW stores projects as UTF-8 JSON. The suggested
 extension is `.oxide.json`. Media is referenced separately and never embedded.
 
 | Field | Meaning |
 | --- | --- |
-| `format_version` | Required integer `4` for new documents. Loading v1–v3 upgrades the project in memory. An explicit save writes v4. |
+| `format_version` | Required integer `6` for new documents. Loading v1–v5 upgrades the project in memory. An explicit save writes v6. |
 | `name` | Nonempty project name. |
 | `bpm` | Finite tempo between 1 and 999. |
 | `sample_rate` | Positive target offline sample rate; must allow at least one frame per step. Live output follows the device's sample rate. |
@@ -16,9 +16,12 @@ extension is `.oxide.json`. Media is referenced separately and never embedded.
 | `tracks[].sample` | UTF-8 path, or `null` when unassigned. |
 | `pattern.steps` | Exactly four arrays of sixteen integer velocities. `0` disables the step; `1..127` triggers a sample. |
 | `patterns` | Optional list of up to 256 named patterns. Each contains a unique nonzero integer `id`, a nonblank `name` of up to 128 UTF-8 bytes, and a `pattern` with the same grid as the main pattern. |
-| `arrangement` | Optional list of pattern bars, in playback order. An omitted or empty list uses the main pattern in the first bar. |
+| `arrangement` | Optional list of pattern bars, in playback order. An omitted or empty list uses the main pattern in the first bar when `pattern_timeline` is absent. |
+| `pattern_timeline` | Optional v6 pattern clip arrangement. When present, `arrangement` must be empty. `min_bars` is a minimum song length from 1 to 4096. `clips` contains one-bar pattern instances. |
+| `pattern_timeline.clips[]` | A unique nonzero integer `id`, a zero-based `lane` (0–3), a zero-based `start_step` (0–65520), and a `source` of type `main`, `pattern` or `variation` with the same fields as the corresponding bar type. |
 | `audio_lanes` | Number of Playlist audio lanes, between 1 and 64. Omitted values default to 8. |
 | `audio_clips` | Optional list of up to 256 audio clips. Each has a unique nonzero integer `id`, a UTF-8 `sample` path, a zero-based `lane` and `start_step` (0–65535), and a finite positive source `duration_seconds` captured at import. Optional `stretch` multiplies the duration (0.125–8, default 1). |
+| `audio_clips[].region` | Optional v5 settings. `source_in` and `source_out` select a region in source seconds, with defaults of 0 and the end of the source. `fade_in` and `fade_out` are nonnegative durations in playback seconds, both defaulting to 0. `gain_db` sets clip level from −60 to +12 dB and defaults to 0 dB. |
 
 Project JSON is limited to 16 MiB, including whitespace.
 Unknown fields, invalid array sizes, malformed JSON and out-of-range values are
@@ -66,15 +69,25 @@ Existing main bars, independent variations, rests, and media references keep
 their original meaning after migration. Named patterns share the project's
 four track slots. Playback and export resolve pattern references before rendering.
 
-Each Playlist clip starts on the shared step grid. The decoded source length times
-`stretch` determines its playback length. Stretch resamples the source and changes
-pitch. The saved duration draws the tile, including when the file
-is missing. Overlapping clips and pattern hits sum before master gain and
-limiting. Playback and export extend the sequence to the end of the last bar
+Convert the bar list to clips to place a pattern at any sixteenth-note step.
+Each clip occupies 16 steps on one lane. The end is exclusive, so two clips
+can touch on the same lane. Clips on different lanes can overlap, with
+simultaneous hits applied in ascending lane order to the shared track voices.
+Playback rounds the absolute musical position of each step to the nearest
+sample frame. The sequence runs through the last whole bar occupied by a clip
+and covers at least `min_bars`, even if there are no clips. Conversion copies
+the old bar count to `min_bars` and leaves rests empty.
+
+Each Playlist clip starts on the shared step grid. The selected source duration
+times `stretch` determines its playback length. Stretch resamples the source and
+changes pitch. The saved source duration draws the tile when media is missing.
+Playback and export apply clip gain and linear fades before mixing overlapping
+clips, pattern hits and master gain. Fades are limited to the playback length.
+Playback and export extend the sequence to the end of the last bar
 that contains audio. Clips can extend through bar 4096 and share a 128 MiB decoded
 audio budget. Clip lanes organize the timeline and feed the same master output.
 
-`project-export` mixes pattern bars and audio clips, then drains remaining
+`project-export` mixes the pattern arrangement and audio clips, then drains remaining
 sample tails. The CLI accepts `--format pcm16` (default), `--format pcm24`,
 and `--format float32` after the output path. All three write stereo RIFF WAVE.
 Float WAV uses the IEEE float format tag and a `fact` chunk whose sample
@@ -105,16 +118,24 @@ session-local and capped at 128 actions.
 | `set_sample` | `track_id`, `sample` (stored path or `null` to unassign) |
 | `set_arrangement` | `bars` (the complete ordered list, or `[]` for single-pattern export) |
 | `insert_bar` | `index` (zero-based), `bar` (any arrangement bar). Inserts before the given index and shifts later bars right. The bar count is the append index. |
+| `convert_arrangement_to_pattern_clips` | Takes no fields. Converts the bar arrangement in one undo action. Use the clip commands for further arrangement edits. |
+| `add_pattern_clip` | `clip`, a new entry with the fields listed under `pattern_timeline.clips[]`. |
+| `move_pattern_clip` | `clip_id`, `lane` and `start_step`. |
+| `remove_pattern_clip` | `clip_id`. Removes one instance and preserves its source. |
 | `add_pattern` | Unused nonzero `pattern_id`, `name`, and optional `pattern` (a blank grid by default). Supply a grid to copy an existing pattern. |
 | `duplicate_pattern` | `source_pattern_id` (omit or use `null` for the main pattern), unused nonzero `pattern_id`, and `name`. Copies the source grid without changing the arrangement. |
 | `set_pattern_step` | `pattern_id`, `track_id`, zero-based `step` (0..15), `velocity` (0..127) |
 | `rename_pattern` | `pattern_id`, `name` |
-| `remove_pattern` | `pattern_id`. Replace or remove its arrangement bars before deleting it. |
-| `remove_pattern_and_keep_bars` | `pattern_id`. Replaces every link to the deleted pattern with an independent variation in the same bar. Undo restores the pattern and all its links in one action. |
+| `remove_pattern` | `pattern_id`. Replace or remove its arrangement bars or clips before deleting it. |
+| `remove_pattern_and_keep_bars` | `pattern_id`. Replaces each linked bar or clip source with an independent variation at the same position. Undo restores the pattern and all its links in one action. |
 | `add_audio_clip` | `clip`, an entry with the fields listed under `audio_clips`. |
 | `move_audio_clip` | `clip_id`, `lane`, and `start_step`. |
 | `remove_audio_clip` | `clip_id`. Removes the clip from the Playlist. |
 | `set_audio_clip_stretch` | `clip_id` and `stretch`. |
+| `trim_audio_clip` | `clip_id`, `start_step`, `source_in`, and optional `source_out` (omit or use `null` for the end of the source). |
+| `split_audio_clip` | `clip_id`, unused nonzero `new_clip_id`, and `step` strictly inside the clip. Both parts keep the original gain. The fades at the outside edges are kept. |
+| `set_audio_clip_fades` | `clip_id`, `fade_in`, and `fade_out` in playback seconds. |
+| `set_audio_clip_gain` | `clip_id` and `gain_db` (−60 to +12). |
 | `set_audio_lane_count` | `lanes`. Existing clips must fit within the new count. |
 
 For example: `{"command":"set_step","track_id":1,"step":0,"velocity":100}`.

@@ -91,8 +91,11 @@ Start with eight audio lanes and use **+ Lane** to add more.
 Drag a WAV, FLAC or MP3 from the library or file manager onto the grid.
 Clips start at their original length and play together where they overlap.
 Drag a clip's right edge to change its duration and pitch.
-Click the ruler to choose where playback starts. Select a clip and click
-**Duplicate** to place a copy after it.
+Use **Trim edges** to select a source region or **Split** to cut a clip on the
+grid. Select a clip to set its gain or fades, or click **Duplicate** to place a
+copy after it. Click the ruler to set the playback start or drag to loop a range.
+Use **Edit pattern bars → Convert bars to clips** to place reusable patterns
+at any step on four pattern lanes. Drag a clip to move that instance.
 See [workspace controls, design and runtime requirements](docs/interface.md).
 
 ![OxideDAW pattern workspace](docs/images/workspace.png)
@@ -143,7 +146,7 @@ cargo run -p oxide-app -- project-export beat.oxide.json beat-24.wav --format pc
 cargo run -p oxide-app -- project-export beat.oxide.json beat-float.wav --format float32
 ```
 
-Export mixes pattern bars and audio clips, including any ringing sample tails.
+Export mixes the pattern arrangement and audio clips, including any ringing sample tails.
 Each format writes stereo audio at the project's sample rate.
 The default is 16-bit PCM (`pcm16`).
 All formats use the same master output limited to the range −1 to +1.
