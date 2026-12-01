@@ -5,23 +5,33 @@ use super::{
 };
 use oxide_audio::playlist::MAX_PLAYLIST_SAMPLES;
 use oxide_core::project::{
-    AudioClip, MAX_AUDIO_CLIPS, MAX_AUDIO_LANES, MAX_CLIP_START_STEP, MAX_CLIP_STRETCH,
-    MIN_CLIP_STRETCH,
+    AudioClip, PatternClip, PatternTimeline, MAX_AUDIO_CLIPS, MAX_AUDIO_LANES, MAX_CLIP_GAIN_DB,
+    MAX_CLIP_START_STEP, MAX_CLIP_STRETCH, MIN_CLIP_GAIN_DB, MIN_CLIP_STRETCH,
 };
+use oxide_core::sequencer::{LoopRange, PATTERN_LANES};
 
 const LANE_HEIGHT: f32 = 49.0;
 const RULER_HEIGHT: f32 = 25.0;
 const PATTERN_HEIGHT: f32 = 31.0;
-const HEADER: f32 = RULER_HEIGHT + PATTERN_HEIGHT;
+
+mod pattern_clips;
 
 pub(super) struct PlaylistView {
     pixels_per_step: f32,
     pub source: Option<PathBuf>,
     pub cursor_step: usize,
+    pub loop_range: Option<LoopRange>,
+    ruler_start: Option<egui::Pos2>,
+    trim_edges: bool,
+    split_mode: bool,
     waveforms: Waveforms,
     selected: Option<u64>,
     drag: Option<ClipDrag>,
     stretch_draft: Option<(u64, f64)>,
+    gain_draft: Option<(u64, f32)>,
+    selected_pattern_clip: Option<u64>,
+    pattern_drag: Option<(u64, f32)>,
+    placing_pattern: bool,
 }
 
 impl Default for PlaylistView {
@@ -30,10 +40,18 @@ impl Default for PlaylistView {
             pixels_per_step: 8.0,
             source: None,
             cursor_step: 0,
+            loop_range: None,
+            ruler_start: None,
+            trim_edges: false,
+            split_mode: false,
             waveforms: Waveforms::default(),
             selected: None,
             drag: None,
             stretch_draft: None,
+            gain_draft: None,
+            selected_pattern_clip: None,
+            pattern_drag: None,
+            placing_pattern: false,
         }
     }
 }
@@ -41,13 +59,22 @@ impl Default for PlaylistView {
 struct ClipDrag {
     id: u64,
     grab_x: f32,
-    stretch: bool,
+    kind: DragKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    Move,
+    Stretch,
+    TrimStart,
+    TrimEnd,
 }
 
 #[derive(Clone, Copy)]
 struct Grid {
     rect: Rect,
     lanes: usize,
+    pattern_lanes: usize,
     pixels_per_step: f32,
 }
 
@@ -57,7 +84,11 @@ impl Grid {
     }
 
     fn lane_y(self, lane: usize) -> f32 {
-        self.rect.top() + HEADER + lane as f32 * LANE_HEIGHT
+        self.pattern_y(self.pattern_lanes) + lane as f32 * LANE_HEIGHT
+    }
+
+    fn pattern_y(self, lane: usize) -> f32 {
+        self.rect.top() + RULER_HEIGHT + lane as f32 * PATTERN_HEIGHT
     }
 
     fn position(self, pointer: egui::Pos2, grab_x: f32) -> (usize, usize) {
@@ -99,12 +130,14 @@ impl Workspace {
                     duration_seconds: (sample.samples.len() / sample.channels) as f64
                         / f64::from(sample.sample_rate),
                     stretch: 1.0,
+                    region: Default::default(),
                 })
             });
         match result {
             Ok(clip) => {
                 if self.edit(&[EditCommand::AddAudioClip { clip }]) {
                     self.playlist.selected = Some(id);
+                    self.playlist.selected_pattern_clip = None;
                     self.playlist.source = None;
                 }
             }
@@ -123,6 +156,25 @@ impl Workspace {
             .iter()
             .find(|clip| Some(clip.id) == self.playlist.selected);
         let mut command = None;
+        let timeline = project.pattern_timeline.as_ref();
+        let pattern_lanes = if timeline.is_some() { PATTERN_LANES } else { 1 };
+        let header = RULER_HEIGHT + pattern_lanes as f32 * PATTERN_HEIGHT;
+        let rack_source = self
+            .selected_pattern
+            .map_or(ArrangementBar::Main {}, |pattern_id| {
+                ArrangementBar::Pattern { pattern_id }
+            });
+        if let Some(timeline) = timeline {
+            let rack_name = pattern_clips::source_name(project, &rack_source);
+            command = self.playlist.pattern_toolbar(ui, timeline, rack_name);
+        } else {
+            self.playlist.placing_pattern = false;
+            self.playlist.pattern_drag = None;
+        }
+        let mut clear_loop = false;
+        let new_clip_id = (project.audio_clips.len() < MAX_AUDIO_CLIPS)
+            .then(|| free_clip_id(&project.audio_clips))
+            .flatten();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Audio clips").strong());
             if ui
@@ -144,9 +196,9 @@ impl Workspace {
                 )
                 .clicked();
             if let Some(clip) = selected.filter(|_| duplicate) {
-                let next_step = clip.start_step.saturating_add(
-                    (clip.duration_seconds * clip.stretch * project.bpm / 15.0).ceil() as usize,
-                );
+                let next_step = clip
+                    .start_step
+                    .saturating_add((clip.playback_seconds() * project.bpm / 15.0).ceil() as usize);
                 if let Some(id) =
                     free_clip_id(&project.audio_clips).filter(|_| next_step <= MAX_CLIP_START_STEP)
                 {
@@ -182,6 +234,77 @@ impl Workspace {
                         stretch: percent / 100.0,
                     });
                 }
+                let mut gain_db = self
+                    .playlist
+                    .gain_draft
+                    .filter(|(id, _)| *id == clip.id)
+                    .map_or(clip.region.gain_db, |(_, gain_db)| gain_db);
+                let gain = ui
+                    .push_id(("clip-gain", clip.id), |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut gain_db)
+                                .range(MIN_CLIP_GAIN_DB..=MAX_CLIP_GAIN_DB)
+                                .speed(0.25)
+                                .max_decimals(2)
+                                .update_while_editing(false)
+                                .prefix("Gain ")
+                                .suffix(" dB"),
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Volume of the selected clip. 0 dB leaves it unchanged.");
+                if gain.dragged() {
+                    self.playlist.gain_draft = Some((clip.id, gain_db));
+                } else {
+                    self.playlist.gain_draft = None;
+                    if gain_db != clip.region.gain_db {
+                        command = Some(EditCommand::SetAudioClipGain {
+                            clip_id: clip.id,
+                            gain_db,
+                        });
+                    }
+                }
+            } else {
+                self.playlist.gain_draft = None;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.playlist.trim_edges, "Trim edges")
+                .on_hover_text(
+                    "Drag either edge to trim the source. Turn off to stretch the right edge.",
+                )
+                .clicked()
+            {
+                self.playlist.trim_edges = !self.playlist.trim_edges;
+                self.playlist.split_mode = false;
+            }
+            if ui
+                .add_enabled(
+                    new_clip_id.is_some(),
+                    egui::Button::new("Split").selected(self.playlist.split_mode),
+                )
+                .on_hover_text("Click a clip to split it on the step grid.")
+                .clicked()
+            {
+                self.playlist.split_mode = !self.playlist.split_mode;
+            }
+            ui.add_enabled_ui(selected.is_some(), |ui| {
+                ui.menu_button("Fades", |ui| {
+                    if let Some(clip) = selected {
+                        if let Some(edit) = fade_menu(ui, clip) {
+                            command = Some(edit);
+                        }
+                    }
+                });
+            });
+            if self.playlist.loop_range.is_some() {
+                clear_loop = ui.button("Clear loop").clicked();
+            } else {
+                ui.add(
+                    egui::Label::new(RichText::new("Drag ruler to loop").color(MUTED))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
             }
             ui.separator();
             ui.add(
@@ -208,42 +331,48 @@ impl Workspace {
             .audio_clips
             .iter()
             .map(|clip| {
-                clip.start_step.saturating_add(
-                    (clip.duration_seconds * clip.stretch * steps_per_second).ceil() as usize,
-                )
+                clip.start_step
+                    .saturating_add((clip.playback_seconds() * steps_per_second).ceil() as usize)
             })
             .max()
             .unwrap_or(0);
-        let step_count = project
-            .arrangement
-            .len()
-            .saturating_mul(STEPS)
+        let pattern_end = project.pattern_bar_count().saturating_mul(STEPS);
+        let step_count = pattern_end
+            .saturating_add(STEPS)
             .max(clip_end.saturating_add(STEPS))
             .max(16 * STEPS)
             .min(max_steps);
         let pixels_per_step = self.playlist.pixels_per_step;
         let mut import = None;
         let mut seek = None;
+        let mut loop_selection = None;
         let width = ui.available_width();
         let spacing = ui.spacing().item_spacing.x;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(72.0, HEADER + lanes as f32 * LANE_HEIGHT),
+                vec2(72.0, header + lanes as f32 * LANE_HEIGHT),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     let (label, _) = ui.allocate_exact_size(
-                        vec2(72.0, HEADER + lanes as f32 * LANE_HEIGHT),
+                        vec2(72.0, header + lanes as f32 * LANE_HEIGHT),
                         Sense::hover(),
                     );
                     ui.painter().rect_filled(label, 0, PANEL);
-                    for (row, name) in std::iter::once("Patterns".to_owned())
+                    let names = (1..=pattern_lanes).map(|lane| {
+                        if timeline.is_some() {
+                            format!("Pattern {lane}")
+                        } else {
+                            "Patterns".to_owned()
+                        }
+                    });
+                    for (row, name) in names
                         .chain((1..=lanes).map(|lane| format!("Audio {lane}")))
                         .enumerate()
                     {
-                        let y = if row == 0 {
-                            RULER_HEIGHT + PATTERN_HEIGHT / 2.0
+                        let y = if row < pattern_lanes {
+                            RULER_HEIGHT + (row as f32 + 0.5) * PATTERN_HEIGHT
                         } else {
-                            HEADER + (row as f32 - 0.5) * LANE_HEIGHT
+                            header + ((row - pattern_lanes) as f32 + 0.5) * LANE_HEIGHT
                         };
                         ui.painter().text(
                             label.left_top() + vec2(8.0, y),
@@ -263,18 +392,31 @@ impl Workspace {
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(
                                 step_count as f32 * pixels_per_step,
-                                HEADER + lanes as f32 * LANE_HEIGHT,
+                                header + lanes as f32 * LANE_HEIGHT,
                             ),
                             Sense::click(),
                         );
                         let grid = Grid {
                             rect,
                             lanes,
+                            pattern_lanes,
                             pixels_per_step,
                         };
                         let visible = ui.clip_rect().intersect(rect);
                         draw_grid(ui, grid, visible, project);
                         let pointer = ui.input(|input| input.pointer.interact_pos());
+                        if let Some(timeline) = timeline {
+                            if let Some(edit) = self.playlist.draw_pattern_clips(
+                                ui,
+                                grid,
+                                visible,
+                                project,
+                                timeline,
+                                &rack_source,
+                            ) {
+                                command = Some(edit);
+                            }
+                        }
                         let audio_area = visible.intersect(Rect::from_min_max(
                             pos2(rect.left(), grid.lane_y(0)),
                             rect.max,
@@ -286,28 +428,56 @@ impl Workspace {
                                 audio_area,
                                 clip,
                                 steps_per_second,
+                                new_clip_id,
                             ) {
                                 command = Some(edit);
                             }
                         }
                         let playback = self.playback.as_ref().filter(|_| self.arrangement_mode);
                         let last_step = playback.map_or_else(
-                            || {
-                                clip_end
-                                    .min(max_steps)
-                                    .max(project.arrangement.len() * STEPS)
-                                    .max(STEPS)
-                                    .div_ceil(STEPS)
-                                    * STEPS
-                                    - 1
-                            },
+                            || clip_end.min(max_steps).max(pattern_end).div_ceil(STEPS) * STEPS - 1,
                             |playback| playback.step_count() - 1,
                         );
-                        if let Some(p) =
-                            pointer.filter(|p| response.clicked() && p.y < grid.lane_y(0))
-                        {
-                            let (_, step) = grid.position(p, 0.0);
-                            seek = Some(step.min(last_step));
+                        let ruler = Rect::from_min_max(
+                            rect.min,
+                            pos2(rect.right(), rect.top() + RULER_HEIGHT),
+                        );
+                        let ruler_response =
+                            ui.interact(ruler, ui.id().with("loop-ruler"), Sense::click_and_drag());
+                        if let Some(p) = pointer.filter(|p| {
+                            ruler_response.clicked()
+                                || (timeline.is_none()
+                                    && response.clicked()
+                                    && p.y < grid.lane_y(0))
+                        }) {
+                            seek = Some(grid.position(p, 0.0).1.min(last_step));
+                        }
+                        if ruler_response.drag_started() {
+                            self.playlist.ruler_start =
+                                ui.input(|input| input.pointer.press_origin());
+                        }
+                        let drag_range = pointer
+                            .zip(self.playlist.ruler_start)
+                            .filter(|_| ruler_response.dragged() || ruler_response.drag_stopped())
+                            .and_then(|(p, origin)| {
+                                loop_selection_at(grid, origin, p, last_step + 1)
+                            });
+                        if ruler_response.drag_stopped() {
+                            self.playlist.ruler_start = None;
+                            loop_selection = drag_range;
+                        }
+                        if let Some(range) = drag_range.or(self.playlist.loop_range) {
+                            let strip = Rect::from_min_max(
+                                pos2(grid.x(range.start as f32), ruler.top()),
+                                pos2(grid.x(range.end as f32), rect.bottom()),
+                            );
+                            ui.painter()
+                                .rect_filled(strip, 0, ACCENT.gamma_multiply(0.17));
+                            ui.painter().hline(
+                                strip.x_range(),
+                                ruler.bottom() - 1.0,
+                                Stroke::new(2.0_f32, ACCENT),
+                            );
                         }
                         let step = playback.map_or_else(
                             || self.playlist.cursor_step.min(last_step) as f32,
@@ -351,17 +521,67 @@ impl Workspace {
                 EditCommand::AddAudioClip { clip } => Some(clip.id),
                 _ => None,
             };
-            if self.edit(&[command]) && new_clip.is_some() {
-                self.playlist.selected = new_clip;
+            let new_pattern_clip = match &command {
+                EditCommand::AddPatternClip { clip } => Some(clip.id),
+                _ => None,
+            };
+            let edited_patterns = matches!(
+                command,
+                EditCommand::AddPatternClip { .. }
+                    | EditCommand::MovePatternClip { .. }
+                    | EditCommand::RemovePatternClip { .. }
+            );
+            if self.edit(&[command]) {
+                if edited_patterns {
+                    self.select_play_target(true);
+                }
+                if let Some(id) = new_clip {
+                    self.playlist.selected = Some(id);
+                    self.playlist.selected_pattern_clip = None;
+                }
+                if let Some(id) = new_pattern_clip {
+                    self.playlist.selected_pattern_clip = Some(id);
+                    self.playlist.selected = None;
+                    self.playlist.placing_pattern = false;
+                }
             }
         }
         if let Some((path, lane, step)) = import {
             self.import_clip(&path, lane, step);
         }
-        if let Some(step) = seek {
-            self.select_play_target(true);
-            self.playlist.cursor_step = step;
+        if clear_loop || loop_selection.is_some() {
+            self.set_playlist_loop(loop_selection);
+        } else if let Some(step) = seek {
+            self.seek_playlist(step);
+        }
+    }
+
+    pub(super) fn seek_playlist(&mut self, step: usize) {
+        self.select_play_target(true);
+        self.playlist.cursor_step = step;
+        if self
+            .playlist
+            .loop_range
+            .is_some_and(|range| !range.contains(step))
+        {
+            self.set_playlist_loop(None);
+        } else {
             self.send(PlaybackCommand::SeekStep(step));
+        }
+    }
+
+    fn set_playlist_loop(&mut self, range: Option<LoopRange>) {
+        self.select_play_target(true);
+        if self.playlist.loop_range == range {
+            return;
+        }
+        self.playlist.loop_range = range;
+        if let Some(range) = range {
+            self.playlist.cursor_step = range.start;
+        }
+        if let Some(playback) = &self.playback {
+            let step = self.playlist.cursor_step.min(playback.step_count() - 1);
+            self.send(PlaybackCommand::SetLoop { range, step });
         }
     }
 }
@@ -374,15 +594,18 @@ impl PlaylistView {
         audio_area: Rect,
         clip: &AudioClip,
         steps_per_second: f64,
+        new_clip_id: Option<u64>,
     ) -> Option<EditCommand> {
-        let source_steps = clip.duration_seconds * steps_per_second;
-        let length = |start: usize, stretch: f64| {
-            (source_steps * stretch).min((MAX_CLIP_START_STEP + 1 - start) as f64) as f32
+        let source_in = clip.region.source_in;
+        let source_end = clip.source_end();
+        let source_steps = (source_end - source_in) * steps_per_second;
+        let length = |start: usize, play_steps: f64| {
+            play_steps.min((MAX_CLIP_START_STEP + 1 - start) as f64) as f32
         };
         let tile = grid.tile(
             clip.lane,
             clip.start_step,
-            length(clip.start_step, clip.stretch),
+            length(clip.start_step, source_steps * clip.stretch),
         );
         if !tile.intersects(audio_area) && !self.drag.as_ref().is_some_and(|d| d.id == clip.id) {
             return None;
@@ -392,26 +615,68 @@ impl PlaylistView {
             ui.id().with(("audio-clip", clip.id)),
             Sense::click_and_drag(),
         );
-        let can_grab_edge = |x| tile.width() >= 24.0 && x >= tile.right() - 9.0;
+        let drag_kind = |x| {
+            if tile.width() < 24.0 || self.split_mode {
+                DragKind::Move
+            } else if self.trim_edges && x <= tile.left() + 9.0 {
+                DragKind::TrimStart
+            } else if x >= tile.right() - 9.0 {
+                if self.trim_edges {
+                    DragKind::TrimEnd
+                } else {
+                    DragKind::Stretch
+                }
+            } else {
+                DragKind::Move
+            }
+        };
         if response.clicked() || response.drag_started() {
             self.selected = Some(clip.id);
+            self.selected_pattern_clip = None;
+        }
+        let split_step = self
+            .split_mode
+            .then(|| {
+                let p = response.interact_pointer_pos()?;
+                let step = grid.position(p, 0.0).1;
+                let offset = step.checked_sub(clip.start_step)?;
+                (offset > 0 && (offset as f64) < source_steps * clip.stretch).then_some(step)
+            })
+            .flatten();
+        if response.clicked() {
+            if let Some((step, new_clip_id)) = split_step.zip(new_clip_id) {
+                self.split_mode = false;
+                return Some(EditCommand::SplitAudioClip {
+                    clip_id: clip.id,
+                    new_clip_id,
+                    step,
+                });
+            }
         }
         if let Some(origin) = ui
             .input(|input| input.pointer.press_origin())
-            .filter(|_| response.drag_started())
+            .filter(|_| response.drag_started() && !self.split_mode)
         {
-            let stretch = can_grab_edge(origin.x);
+            let kind = drag_kind(origin.x);
+            let edge = match kind {
+                DragKind::Stretch | DragKind::TrimEnd => tile.right(),
+                _ => tile.left(),
+            };
             self.drag = Some(ClipDrag {
                 id: clip.id,
-                stretch,
-                grab_x: origin.x - if stretch { tile.right() } else { tile.left() },
+                kind,
+                grab_x: origin.x - edge,
             });
         }
-        if response.hover_pos().is_some_and(|pos| can_grab_edge(pos.x))
+        if self.split_mode && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if response
+            .hover_pos()
+            .is_some_and(|pos| drag_kind(pos.x) != DragKind::Move)
             || self
                 .drag
                 .as_ref()
-                .is_some_and(|d| d.id == clip.id && d.stretch)
+                .is_some_and(|d| d.id == clip.id && d.kind != DragKind::Move)
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
@@ -420,38 +685,95 @@ impl PlaylistView {
             .as_ref()
             .filter(|d| d.id == clip.id)
             .and_then(|drag| {
-                let pointer = response.interact_pointer_pos()?;
-                if !audio_area.contains(pointer) {
-                    return None;
-                }
-                if drag.stretch {
-                    let end =
-                        f64::from((pointer.x - drag.grab_x - tile.left()) / grid.pixels_per_step);
-                    let stretch =
-                        (end.max(0.0) / source_steps).clamp(MIN_CLIP_STRETCH, MAX_CLIP_STRETCH);
-                    Some(EditCommand::SetAudioClipStretch {
+                let pointer = response
+                    .interact_pointer_pos()
+                    .filter(|p| audio_area.contains(*p))?;
+                let length_steps =
+                    f64::from((pointer.x - drag.grab_x - tile.left()) / grid.pixels_per_step);
+                let seconds_per_step = 1.0 / (steps_per_second * clip.stretch);
+                let min_length = (source_end - source_in).min(0.001);
+                match drag.kind {
+                    DragKind::Move => {
+                        let (lane, start_step) = grid.position(pointer, drag.grab_x);
+                        Some(EditCommand::MoveAudioClip {
+                            clip_id: clip.id,
+                            lane,
+                            start_step,
+                        })
+                    }
+                    DragKind::Stretch => Some(EditCommand::SetAudioClipStretch {
                         clip_id: clip.id,
-                        stretch,
-                    })
-                } else {
-                    let (lane, start_step) = grid.position(pointer, drag.grab_x);
-                    Some(EditCommand::MoveAudioClip {
-                        clip_id: clip.id,
-                        lane,
-                        start_step,
-                    })
+                        stretch: (length_steps / source_steps)
+                            .clamp(MIN_CLIP_STRETCH, MAX_CLIP_STRETCH),
+                    }),
+                    DragKind::TrimEnd => {
+                        let end = (source_in + length_steps * seconds_per_step).clamp(
+                            (source_in + min_length).min(clip.duration_seconds),
+                            clip.duration_seconds,
+                        );
+                        Some(EditCommand::TrimAudioClip {
+                            clip_id: clip.id,
+                            start_step: clip.start_step,
+                            source_in,
+                            source_out: (end < clip.duration_seconds).then_some(end),
+                        })
+                    }
+                    DragKind::TrimStart => {
+                        let (min_step, max_step) = (
+                            clip.start_step
+                                .saturating_sub((source_in / seconds_per_step).floor() as usize),
+                            clip.start_step
+                                .saturating_add(
+                                    ((source_end - source_in - min_length) / seconds_per_step)
+                                        .floor() as usize,
+                                )
+                                .min(MAX_CLIP_START_STEP),
+                        );
+                        let (_, start_step) = grid.position(pointer, drag.grab_x);
+                        let start_step = start_step.clamp(min_step, max_step);
+                        let offset = start_step as f64 - clip.start_step as f64;
+                        Some(EditCommand::TrimAudioClip {
+                            clip_id: clip.id,
+                            start_step,
+                            source_in: (source_in + offset * seconds_per_step).max(0.0),
+                            source_out: clip.region.source_out,
+                        })
+                    }
                 }
             });
-        let (lane, start_step, stretch) = match candidate.as_ref() {
+        let (lane, start_step, stretch, first, last) = match candidate.as_ref() {
             Some(EditCommand::MoveAudioClip {
                 lane, start_step, ..
-            }) => (*lane, *start_step, clip.stretch),
+            }) => (*lane, *start_step, clip.stretch, source_in, source_end),
             Some(EditCommand::SetAudioClipStretch { stretch, .. }) => {
-                (clip.lane, clip.start_step, *stretch)
+                (clip.lane, clip.start_step, *stretch, source_in, source_end)
             }
-            _ => (clip.lane, clip.start_step, clip.stretch),
+            Some(EditCommand::TrimAudioClip {
+                start_step,
+                source_in,
+                source_out,
+                ..
+            }) => (
+                clip.lane,
+                *start_step,
+                clip.stretch,
+                *source_in,
+                source_out.unwrap_or(clip.duration_seconds),
+            ),
+            _ => (
+                clip.lane,
+                clip.start_step,
+                clip.stretch,
+                source_in,
+                source_end,
+            ),
         };
-        let destination = grid.tile(lane, start_step, length(start_step, stretch));
+        let playback_seconds = (last - first) * stretch;
+        let destination = grid.tile(
+            lane,
+            start_step,
+            length(start_step, playback_seconds * steps_per_second),
+        );
         let name = clip
             .sample
             .file_name()
@@ -465,24 +787,76 @@ impl PlaylistView {
             lane,
             self.selected == Some(clip.id),
             preview,
+            (first / clip.duration_seconds, last / clip.duration_seconds),
         );
+        if self.trim_edges && destination.width() >= 24.0 {
+            let edge = destination.left_center() + vec2(4.0, 0.0);
+            ui.painter().line_segment(
+                [edge - vec2(0.0, 7.0), edge + vec2(0.0, 7.0)],
+                Stroke::new(1.0_f32, MUTED),
+            );
+        }
+        if let Some(step) = split_step.filter(|_| response.hovered()) {
+            ui.painter().vline(
+                grid.x(step as f32),
+                tile.y_range(),
+                Stroke::new(1.0_f32, ACCENT),
+            );
+        }
         let stopped = response.drag_stopped();
         let help = if matches!(preview, Some(Preview::Unavailable)) {
             " · Media unavailable"
         } else {
             ""
         };
-        response.on_hover_text(format!(
-            "{} · {:.2} s{help}",
-            name,
-            clip.duration_seconds * stretch
-        ));
+        response.on_hover_text(format!("{} · {:.2} s{help}", name, playback_seconds));
         if stopped {
             self.drag = None;
             return candidate;
         }
         None
     }
+}
+
+fn loop_selection_at(
+    grid: Grid,
+    origin: egui::Pos2,
+    pointer: egui::Pos2,
+    end: usize,
+) -> Option<LoopRange> {
+    let step = |x: f32| (((x - grid.rect.left()) / grid.pixels_per_step).round() as usize).min(end);
+    let a = step(origin.x);
+    let b = step(pointer.x);
+    (a != b).then_some(LoopRange {
+        start: a.min(b),
+        end: a.max(b),
+    })
+}
+
+fn fade_menu(ui: &mut egui::Ui, clip: &AudioClip) -> Option<EditCommand> {
+    let mut fade_in = clip.region.fade_in;
+    let mut fade_out = clip.region.fade_out;
+    for (label, value) in [("Fade in", &mut fade_in), ("Fade out", &mut fade_out)] {
+        ui.menu_button(label, |ui| {
+            for ms in [0, 5, 10, 25, 50, 100, 250] {
+                let seconds = f64::from(ms) / 1000.0;
+                if ui
+                    .selectable_label(*value == seconds, format!("{ms} ms"))
+                    .clicked()
+                {
+                    *value = seconds;
+                    ui.close();
+                }
+            }
+        });
+    }
+    (fade_in != clip.region.fade_in || fade_out != clip.region.fade_out).then_some(
+        EditCommand::SetAudioClipFades {
+            clip_id: clip.id,
+            fade_in,
+            fade_out,
+        },
+    )
 }
 
 fn free_clip_id(clips: &[AudioClip]) -> Option<u64> {
@@ -493,6 +867,12 @@ fn draw_grid(ui: &egui::Ui, grid: Grid, visible: Rect, project: &oxide_core::Pro
     let painter = ui.painter();
     let rect = grid.rect;
     painter.rect_filled(rect, 0, BACK);
+    for lane in 0..grid.pattern_lanes {
+        let y = grid.pattern_y(lane);
+        let row = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + PATTERN_HEIGHT));
+        painter.rect_filled(row, 0, if lane % 2 == 0 { WELL } else { BACK });
+        painter.hline(row.x_range(), y, Stroke::new(1.0_f32, EDGE));
+    }
     for lane in 0..grid.lanes {
         let y = grid.lane_y(lane);
         let row = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + LANE_HEIGHT));
@@ -520,6 +900,9 @@ fn draw_grid(ui: &egui::Ui, grid: Grid, visible: Rect, project: &oxide_core::Pro
             FontId::monospace(11.0),
             MUTED,
         );
+        if project.pattern_timeline.is_some() {
+            continue;
+        }
         let empty = project.arrangement.is_empty() && bar == 0;
         let name = match project.arrangement.get(bar) {
             Some(ArrangementBar::Pattern { pattern_id }) => project
@@ -561,6 +944,7 @@ fn draw_clip(
     lane: usize,
     selected: bool,
     preview: Option<&Preview>,
+    source_fraction: (f64, f64),
 ) {
     let color = if matches!(preview, Some(Preview::Unavailable)) {
         COPPER
@@ -591,6 +975,9 @@ fn draw_clip(
         );
     }
     if let Some(Preview::Ready(peaks)) = preview.filter(|_| rect.width() >= 20.0) {
+        let first = (source_fraction.0 * peaks.len() as f64) as usize;
+        let last = (source_fraction.1 * peaks.len() as f64).ceil() as usize;
+        let peaks = &peaks[first.min(peaks.len())..last.min(peaks.len())];
         let area = rect.shrink2(vec2(4.0, 1.0));
         let mid = area.bottom() - 12.0;
         let spacing = area.width() / peaks.len() as f32;
@@ -629,6 +1016,7 @@ mod tests {
         let grid = Grid {
             rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 300.0)),
             lanes: 4,
+            pattern_lanes: 1,
             pixels_per_step: 10.0,
         };
         let clip = AudioClip {
@@ -638,6 +1026,7 @@ mod tests {
             start_step: 2,
             duration_seconds: 1.0,
             stretch: 1.0,
+            region: Default::default(),
         };
         let mut frame = |events: Vec<egui::Event>| {
             let mut edit = None;
@@ -649,7 +1038,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        edit = view.clip_widget(ui, grid, grid.rect, &clip, 8.0);
+                        edit = view.clip_widget(ui, grid, grid.rect, &clip, 8.0, Some(6));
                     });
                 },
             );

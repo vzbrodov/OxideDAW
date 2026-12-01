@@ -1,6 +1,6 @@
 //! End-to-end document workflow; no audio device is needed.
 use oxide_core::{
-    project::FORMAT_VERSION,
+    project::{NamedPattern, FORMAT_VERSION},
     sequencer::{ArrangementBar, Pattern},
     Project,
 };
@@ -564,6 +564,194 @@ fn playlist_mixes_overlaps_and_packs_audio_without_changing_the_wav() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Audio clip 11"));
     assert!(!fixture.0.join("missing.wav").exists());
+}
+
+#[test]
+fn pattern_clip_conversion_and_edits_preserve_links_timing_and_trailing_rest() {
+    let fixture = Fixture::new();
+    fixture.wave_samples(1, &[8192]);
+    let path = fixture.0.join("beat.oxide.json");
+    let mut project = Project {
+        bpm: 137.25,
+        sample_rate: 8000,
+        master_volume: 1.0,
+        ..Project::default()
+    };
+    project.tracks[0].sample = Some("sample.wav".into());
+    project.pattern.set(0, 0, 127).unwrap();
+    let mut named = Pattern::default();
+    for step in [0, 7, 15] {
+        named.set(0, step, 127).unwrap();
+    }
+    project.patterns.push(NamedPattern {
+        id: 42,
+        name: "Verse".into(),
+        pattern: named,
+    });
+    let mut variation = Pattern::default();
+    variation.set(0, 2, 127).unwrap();
+    project.arrangement = vec![
+        ArrangementBar::Main {},
+        ArrangementBar::Pattern { pattern_id: 42 },
+        ArrangementBar::Variation { pattern: variation },
+        ArrangementBar::Pattern { pattern_id: 42 },
+        ArrangementBar::Rest {},
+    ];
+    let mut legacy = serde_json::to_value(&project).unwrap();
+    legacy["format_version"] = 5.into();
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let export = |name: &str| {
+        let out = fixture.run(&["project-export", "beat.oxide.json", name]);
+        assert!(out.status.success(), "{out:?}");
+        fixture.0.join(name)
+    };
+    let before = export("legacy.wav");
+    let converted = fixture.edit(concat!(
+        r#"{"command":"convert_arrangement_to_pattern_clips"}"#,
+        "\nundo\nsave\nredo\nsave\nquit\n",
+    ));
+    assert!(converted.status.success(), "{converted:?}");
+    let timeline = Project::load(&path).unwrap().pattern_timeline.unwrap();
+    assert_eq!(timeline.min_bars, 5);
+    assert_eq!(timeline.clips.len(), 4);
+    assert_eq!(
+        fs::read(before).unwrap(),
+        fs::read(export("converted.wav")).unwrap()
+    );
+
+    let rejected = fixture.edit(concat!(
+        r#"[{"command":"remove_pattern_clip","clip_id":1},"#,
+        r#"{"command":"move_pattern_clip","clip_id":4,"lane":0,"start_step":27}]"#,
+        "\nsave\nquit\n",
+    ));
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("overlap"));
+    assert_eq!(
+        Project::load(&path).unwrap().pattern_timeline,
+        Some(timeline)
+    );
+
+    let edited = fixture.edit(concat!(
+        r#"{"command":"move_pattern_clip","clip_id":4,"lane":1,"start_step":27}"#,
+        "\nundo\nredo\n",
+        r#"{"command":"set_pattern_step","pattern_id":42,"track_id":1,"step":5,"velocity":127}"#,
+        "\n",
+        r#"{"command":"add_pattern_clip","clip":{"id":15,"lane":2,"start_step":51,"source":{"type":"main"}}}"#,
+        "\nsave\nquit\n",
+    ));
+    assert!(edited.status.success(), "{edited:?}");
+    let info = fixture.run(&["project-info", "beat.oxide.json"]);
+    assert!(String::from_utf8_lossy(&info.stdout).contains("Pattern clip 4: lane 2, step 27"));
+    let result = export("moved.wav");
+    let audio = oxide_dsp::sample::AudioSample::load(&result).unwrap();
+    let clock = oxide_core::sequencer::Transport::new(8000, 137.25).unwrap();
+    let expected: Vec<_> = [
+        (0, 0.25),
+        (16, 0.25),
+        (21, 0.25),
+        (23, 0.25),
+        (27, 0.25),
+        (31, 0.25),
+        (32, 0.25),
+        (34, 0.5),
+        (42, 0.25),
+        (51, 0.25),
+    ]
+    .map(|(step, value)| (clock.step_frame(step) as usize, [value; 2]))
+    .to_vec();
+    let frames = audio.samples.as_chunks::<2>().0;
+    assert_eq!(frames.len(), clock.step_frame(80) as usize);
+    let audible: Vec<_> = frames
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, frame)| *frame != [0.0; 2])
+        .collect();
+    assert_eq!(audible, expected);
+
+    let detached = fixture.edit(concat!(
+        r#"{"command":"remove_pattern_and_keep_bars","pattern_id":42}"#,
+        "\nsave\nquit\n",
+    ));
+    assert!(detached.status.success(), "{detached:?}");
+    assert_eq!(
+        fs::read(result).unwrap(),
+        fs::read(export("detached.wav")).unwrap()
+    );
+}
+
+#[test]
+fn clip_trim_split_fades_and_gain_round_trip_into_wav() {
+    let fixture = Fixture::new();
+    let mut source = vec![8192; 8000];
+    source[4000..].fill(16384);
+    fixture.wave_samples(1, &source);
+    let path = fixture.0.join("beat.oxide.json");
+    Project {
+        bpm: 120.0,
+        sample_rate: 8000,
+        master_volume: 1.0,
+        ..Project::default()
+    }
+    .save_new(&path)
+    .unwrap();
+    let edits = fixture.edit(concat!(
+        r#"[{"command":"add_audio_clip","clip":{"id":11,"sample":"sample.wav","lane":0,"start_step":2,"duration_seconds":1}},"#,
+        r#"{"command":"trim_audio_clip","clip_id":11,"start_step":3,"source_in":0.125,"source_out":0.875},"#,
+        r#"{"command":"split_audio_clip","clip_id":11,"new_clip_id":27,"step":6},"#,
+        r#"{"command":"set_audio_clip_fades","clip_id":11,"fade_in":0.002,"fade_out":0},"#,
+        r#"{"command":"set_audio_clip_fades","clip_id":27,"fade_in":0,"fade_out":0.002}]"#,
+        "\nundo\nredo\n",
+        r#"{"command":"set_audio_clip_gain","clip_id":11,"gain_db":-6.0206}"#,
+        "\nundo\nsave\nquit\n",
+    ));
+    assert!(edits.status.success(), "{edits:?}");
+    assert_eq!(
+        Project::load(&path).unwrap().audio_clips[0].region.gain_db,
+        0.0
+    );
+    let edits = fixture.edit(concat!(
+        r#"{"command":"set_audio_clip_gain","clip_id":11,"gain_db":-6.0206}"#,
+        "\nundo\nredo\nsave\nquit\n",
+    ));
+    assert!(edits.status.success(), "{edits:?}");
+    let project = Project::load(&path).unwrap();
+    let [left, right] = project.audio_clips.as_slice() else {
+        panic!("Expected the two split regions");
+    };
+    assert_eq!(left.region.source_out, Some(0.5));
+    assert_eq!(left.region.gain_db, -6.0206);
+    assert_eq!(right.region.source_in, 0.5);
+    assert_eq!(right.region.source_out, Some(0.875));
+    assert_eq!(right.region.gain_db, 0.0);
+    let rejected = fixture.edit(concat!(
+        r#"{"command":"set_audio_clip_gain","clip_id":27,"gain_db":13}"#,
+        "\nsave\nquit\n",
+    ));
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("between -60 and +12 dB"));
+    assert_eq!(Project::load(&path).unwrap(), project);
+    let export = fixture.run(&[
+        "project-export",
+        "beat.oxide.json",
+        "edits.wav",
+        "--format",
+        "float32",
+    ]);
+    assert!(export.status.success(), "{export:?}");
+    let rendered = oxide_dsp::sample::AudioSample::load(&fixture.0.join("edits.wav")).unwrap();
+    let frames = rendered.samples.as_chunks::<2>().0;
+    assert_eq!(frames[2999], [0.0; 2]);
+    assert_eq!(frames[3000], [0.0; 2]);
+    assert!((frames[3001][0] - 0.125 / 15.0).abs() < 1e-6);
+    assert_eq!(frames[3015], [0.125; 2]);
+    assert_eq!(frames[5999], [0.125; 2]);
+    assert_eq!(frames[6000], [0.5; 2]);
+    assert_eq!(frames[8984], [0.5; 2]);
+    assert_eq!(frames[8999], [0.0; 2]);
+    assert_eq!(frames[9000], [0.0; 2]);
+    let original = oxide_dsp::sample::AudioSample::load(&fixture.0.join("sample.wav")).unwrap();
+    assert_eq!(original.samples.len(), 8000);
 }
 
 #[test]

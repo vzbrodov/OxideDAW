@@ -2,7 +2,7 @@
 use crate::pattern::PatternRenderer;
 use crate::playlist::PlaylistAudio;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use oxide_core::sequencer::{sequence_step_count, Pattern, PlaybackBar, TRACKS};
+use oxide_core::sequencer::{sequence_step_count, LoopRange, Pattern, PlaybackBar, TRACKS};
 use oxide_dsp::sample::AudioSample;
 use ringbuf::{
     traits::{Consumer, Producer, Split},
@@ -19,6 +19,7 @@ const COMMAND_CAPACITY: usize = 64;
 pub struct PlaylistStart {
     pub audio: PlaylistAudio,
     pub step: usize,
+    pub loop_range: Option<LoopRange>,
 }
 
 /// Small, allocation-free messages applied in FIFO order at audio callback boundaries.
@@ -28,6 +29,10 @@ pub enum PlaybackCommand {
     Pause,
     Stop,
     SeekStep(usize),
+    SetLoop {
+        range: Option<LoopRange>,
+        step: usize,
+    },
     SetBpm(f64),
     SetState {
         pattern: Pattern,
@@ -51,7 +56,9 @@ pub struct Playback {
     commands: HeapProd<PlaybackCommand>,
     sample_rate: u32,
     step_count: usize,
-    playlist_bpm: Option<f64>,
+    fixed_tempo: bool,
+    bpm: f64,
+    loop_range: Option<LoopRange>,
     position_steps: Arc<AtomicU32>,
     peaks: Arc<[AtomicU32; TRACKS + 2]>,
 }
@@ -76,15 +83,38 @@ impl Playback {
             PlaybackCommand::SeekStep(step) if *step >= self.step_count => {
                 return Err(format!("Expected step between 0 and {}", self.step_count - 1).into());
             }
+            PlaybackCommand::SeekStep(step)
+                if self.loop_range.is_some_and(|range| !range.contains(*step)) =>
+            {
+                return Err("Step is outside the loop range".into());
+            }
             _ => {}
         }
+        let (next_bpm, next_range) = match &command {
+            PlaybackCommand::SetBpm(bpm) | PlaybackCommand::SetState { bpm, .. } => {
+                (*bpm, self.loop_range)
+            }
+            PlaybackCommand::SetLoop { range, step } => {
+                if *step >= self.step_count
+                    || range
+                        .is_some_and(|range| range.end > self.step_count || !range.contains(*step))
+                {
+                    return Err("Invalid Playlist loop range or start position".into());
+                }
+                (self.bpm, *range)
+            }
+            _ => (self.bpm, self.loop_range),
+        };
         self.commands
             .try_push(command)
-            .map_err(|_| "Playback command queue is full; retry later".into())
+            .map_err(|_| "Playback command queue is full; retry later")?;
+        self.bpm = next_bpm;
+        self.loop_range = next_range;
+        Ok(())
     }
 
     fn validate_bpm(&self, bpm: f64) -> Result<()> {
-        if self.playlist_bpm.is_some_and(|initial| initial != bpm) {
+        if (self.fixed_tempo || self.loop_range.is_some()) && self.bpm != bpm {
             return Err("Restart Playlist playback to change tempo".into());
         }
         oxide_core::sequencer::Transport::new(self.sample_rate, bpm)?;
@@ -93,6 +123,10 @@ impl Playback {
 
     pub fn step_count(&self) -> usize {
         self.step_count
+    }
+
+    pub fn loop_range(&self) -> Option<LoopRange> {
+        self.loop_range
     }
 
     /// Musical position reported by the audio callback, in continuous steps.
@@ -118,7 +152,8 @@ impl Playback {
                 }))
             },
             volume,
-            None,
+            false,
+            0.0,
         )
     }
 
@@ -166,16 +201,28 @@ impl Playback {
         }
         // Validate tempo before device enumeration.
         oxide_core::sequencer::Transport::new(48000, bpm)?;
-        let playlist_bpm = (!playlist.audio.is_empty()).then_some(bpm);
-        Self::start_source(
+        let mut loop_range = playlist.loop_range;
+        if loop_range.is_some_and(|range| range.start >= range.end) {
+            return Err("Playlist loop end must follow its start".into());
+        }
+        let fixed_tempo = !playlist.audio.is_empty();
+        let mut playback = Self::start_source(
             device_name,
-            move |rate| {
+            |rate| {
                 playlist
                     .audio
                     .extend_arrangement(&mut arrangement, rate, bpm)?;
                 let mut renderer = PatternRenderer::new(samples, pattern, rate, bpm, volume)?;
                 renderer.set_playlist(playlist.audio);
-                let step = playlist.step.min(sequence_step_count(&arrangement) - 1);
+                let (step, range) = fit_playlist_position(
+                    playlist.step,
+                    loop_range,
+                    sequence_step_count(&arrangement),
+                );
+                loop_range = range;
+                if let Some(range) = range {
+                    renderer.set_loop_range(range, &arrangement)?;
+                }
                 renderer.seek_sequence_step(step, &arrangement)?;
                 renderer.play();
                 Ok(Source::Pattern {
@@ -184,15 +231,19 @@ impl Playback {
                 })
             },
             volume,
-            playlist_bpm,
-        )
+            fixed_tempo,
+            bpm,
+        )?;
+        playback.loop_range = loop_range;
+        Ok(playback)
     }
 
     fn start_source(
         device_name: Option<&str>,
         create: impl FnOnce(u32) -> Result<Source>,
         volume: f32,
-        playlist_bpm: Option<f64>,
+        fixed_tempo: bool,
+        bpm: f64,
     ) -> Result<Self> {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err("Volume must be between 0 and 1".into());
@@ -256,11 +307,30 @@ impl Playback {
             commands,
             sample_rate: config.sample_rate.0,
             step_count,
-            playlist_bpm,
+            fixed_tempo,
+            bpm,
+            loop_range: None,
             position_steps,
             peaks,
         })
     }
+}
+
+fn fit_playlist_position(
+    requested_step: usize,
+    range: Option<LoopRange>,
+    step_count: usize,
+) -> (usize, Option<LoopRange>) {
+    let range = range
+        .filter(|range| range.start < step_count)
+        .map(|range| LoopRange {
+            start: range.start,
+            end: range.end.min(step_count),
+        });
+    let step = range.map_or(requested_step.min(step_count - 1), |range| {
+        requested_step.clamp(range.start, range.end - 1)
+    });
+    (step, range)
 }
 
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -350,6 +420,14 @@ fn apply_commands(source: &mut Source, commands: &mut HeapCons<PlaybackCommand>)
                 PlaybackCommand::Pause => renderer.pause(),
                 PlaybackCommand::Stop => renderer.stop(),
                 PlaybackCommand::SeekStep(step) => {
+                    let _ = renderer.seek_sequence_step(step, arrangement);
+                }
+                PlaybackCommand::SetLoop { range, step } => {
+                    if let Some(range) = range {
+                        let _ = renderer.set_loop_range(range, arrangement);
+                    } else {
+                        renderer.clear_loop_range();
+                    }
                     let _ = renderer.seek_sequence_step(step, arrangement);
                 }
                 PlaybackCommand::SetBpm(bpm) => {
@@ -652,5 +730,22 @@ mod tests {
         assert_eq!(renderer.next_frame(), (0.5, 0.5));
         assert_eq!(renderer.next_frame(), (0.5, 0.5));
         assert_eq!(renderer.next_frame(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn starting_a_shortened_playlist_fits_the_cursor_and_loop_to_its_length() {
+        let range = Some(LoopRange { start: 12, end: 24 });
+        assert_eq!(
+            fit_playlist_position(20, range, 16),
+            (15, Some(LoopRange { start: 12, end: 16 }))
+        );
+        assert_eq!(
+            fit_playlist_position(3, range, 16),
+            (12, Some(LoopRange { start: 12, end: 16 }))
+        );
+        assert_eq!(
+            fit_playlist_position(48, Some(LoopRange { start: 32, end: 64 }), 16),
+            (15, None)
+        );
     }
 }

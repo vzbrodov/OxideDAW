@@ -114,7 +114,8 @@ struct Workspace {
 impl Workspace {
     fn new(session: Session, ctx: &egui::Context) -> Result<Self, image::ImageError> {
         let bpm = session.editor.project().bpm;
-        let has_clips = !session.editor.project().audio_clips.is_empty();
+        let project = session.editor.project();
+        let has_clips = project.pattern_timeline.is_some() || !project.audio_clips.is_empty();
         let volume = session.editor.project().master_volume;
         let folder = session.media_base.display().to_string();
         let velocity = session.editor.project().pattern.get(0, 0).unwrap_or(0);
@@ -259,7 +260,8 @@ impl Workspace {
             && self.playback.is_some()
             && (project.playback_bars().as_ref().ok() != Some(&self.playback_bars)
                 || project.audio_clips != self.playback_clips
-                || (!project.audio_clips.is_empty() && project.bpm != self.playback_bpm))
+                || ((!project.audio_clips.is_empty() || self.playlist.loop_range.is_some())
+                    && project.bpm != self.playback_bpm))
         {
             self.playback = None;
             self.playing = false;
@@ -307,7 +309,7 @@ impl Workspace {
         self.preview = None;
         self.preview_until = None;
         let playing_notice = if self.arrangement_mode {
-            "Playing Playlist. Space pauses; stop returns to the first bar."
+            "Playing Playlist. Space pauses."
         } else {
             "Playing selected pattern. Space pauses; stop returns to the first step."
         };
@@ -383,12 +385,21 @@ impl Workspace {
                 } else {
                     0
                 },
+                loop_range: self
+                    .arrangement_mode
+                    .then_some(self.playlist.loop_range)
+                    .flatten(),
             },
             project.bpm,
             None,
             project.master_volume,
         ) {
             Ok(playback) => {
+                if self.arrangement_mode {
+                    self.playlist.loop_range = playback.loop_range();
+                    self.playlist.cursor_step =
+                        self.playlist.cursor_step.min(playback.step_count() - 1);
+                }
                 self.playback = Some(playback);
                 self.playback_bars = bars;
                 self.playback_clips.clone_from(&project.audio_clips);
@@ -402,7 +413,7 @@ impl Workspace {
 
     fn stop(&mut self) {
         if self.arrangement_mode {
-            self.playlist.cursor_step = 0;
+            self.playlist.cursor_step = self.playlist.loop_range.map_or(0, |range| range.start);
         }
         self.preview = None;
         self.preview_until = None;
@@ -410,7 +421,12 @@ impl Workspace {
         self.send(PlaybackCommand::Stop);
         self.playing = false;
         if self.playback.is_some() || !had_stream {
-            self.notice("Stopped. Press Play to start from the first step.", false);
+            let status = if self.arrangement_mode && self.playlist.loop_range.is_some() {
+                "Stopped at the start of the loop."
+            } else {
+                "Stopped. Press Play to start from the first step."
+            };
+            self.notice(status, false);
         }
     }
 

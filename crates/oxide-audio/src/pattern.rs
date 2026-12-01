@@ -1,6 +1,6 @@
 //! Four-track offline/realtime renderer with bounded polyphony and no render-time allocation.
 use crate::playlist::{ClipPlayer, PlaylistAudio};
-use oxide_core::sequencer::{Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
+use oxide_core::sequencer::{LoopRange, Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
 pub const VOICES_PER_TRACK: usize = 8;
@@ -73,7 +73,19 @@ impl PatternRenderer {
     }
 
     pub(crate) fn set_playlist(&mut self, audio: PlaylistAudio) {
-        self.clips = ClipPlayer::new(audio);
+        self.clips = ClipPlayer::new(audio, self.sample_rate, self.transport.bpm());
+    }
+
+    pub(crate) fn set_loop_range(
+        &mut self,
+        range: LoopRange,
+        arrangement: &[PlaybackBar],
+    ) -> Result<(), &'static str> {
+        self.transport.set_loop_range(range, arrangement)
+    }
+
+    pub(crate) fn clear_loop_range(&mut self) {
+        self.transport.clear_loop_range();
     }
 
     pub fn play(&mut self) {
@@ -117,7 +129,7 @@ impl PatternRenderer {
     ) -> Result<(), &'static str> {
         self.transport.seek_sequence_step(step, arrangement)?;
         self.clear_voices();
-        self.clips.seek(step, &self.transport, self.sample_rate);
+        self.clips.seek(step, self.transport.position());
         Ok(())
     }
 
@@ -188,7 +200,20 @@ impl PatternRenderer {
                 );
                 cursor = offset;
                 match event {
-                    SequenceEvent::Step { step, .. } => clips.start_step(step, rate),
+                    SequenceEvent::Step {
+                        step,
+                        loop_restart_frame,
+                        ..
+                    } => {
+                        if let Some(frame) = loop_restart_frame {
+                            for track in &mut *tracks {
+                                track.voices.fill(SamplerVoice::default());
+                                track.next_voice = 0;
+                            }
+                            clips.seek(step, frame);
+                        }
+                        clips.start_step(step);
+                    }
                     SequenceEvent::Trigger(trigger) => {
                         tracks[trigger.track].trigger(trigger.velocity);
                     }

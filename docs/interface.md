@@ -52,7 +52,7 @@ Use the searchable selector in the panel header to choose the main pattern
 or a named pattern. Open **Pattern…** to create a blank pattern or duplicate the
 selected pattern. A duplicate starts with the same steps and velocities and is
 selected for editing. The menu also lets you rename or delete named patterns.
-Deleting a pattern converts its linked arrangement bars into independent
+Deleting a pattern converts its linked arrangement bars and clips into independent
 variations with the same steps and velocities. Undo restores the pattern and its
 links together.
 Click a pad to toggle velocity 0/100; right-click to select without changing it.
@@ -128,11 +128,31 @@ it between lanes or steps. Drag the right edge or edit the percentage to change
 its duration. This resamples the clip and changes its pitch. Select the clip
 and click **Duplicate** to place a copy after it, or **Remove clip** to delete it.
 The waveform shows the shape of the recording inside its tile.
+Enable **Trim edges** and drag either edge to choose how much of the source
+plays. Click **Split**, then click inside the clip to cut it on the step grid.
+Use **Fades** to soften either edge. Drag **Gain** or click it to enter a value
+between −60 and +12 dB. Gain applies to the selected clip during playback and
+WAV export. Use 0 dB for the original level.
+
 Use the horizontal scrollbar and **Zoom** to navigate. Click the ruler to set
-the start position or seek during playback. Stop resets the playhead to the beginning.
+the start position or seek during playback. Drag the ruler to loop a range of
+steps. **Clear loop** or a seek outside the range removes it. The loop is a
+session setting. Stop resets the playhead to the loop start or the first step.
 Clip edits save with the project and undo in one step.
 
-Expand **Edit pattern bars** in the Playlist to edit the order. The
+Expand **Edit pattern bars** and click **Convert bars to clips** to arrange
+patterns directly on the grid. Conversion keeps the existing positions,
+sources and song length. Undo brings back the bar arrangement.
+
+Choose a pattern in the Rack, click **Place** with its name, then click a
+free spot on a pattern lane. Drag a tile to move it by sixteenth-note steps
+or to a different lane. Clips in different lanes play together where they
+overlap. Press Escape to cancel placement or a drag. Select a tile to
+duplicate it into a free spot immediately after its end or remove it.
+Editing a linked pattern in the Rack updates every instance of that pattern.
+Each clip edit is a single undo action.
+
+The bar editor is available before conversion. The
 add button shows the selected pattern's name, for example
 **+ Verse**. It inserts a bar that follows edits to that pattern.
 **+ Variation** captures the current pattern as an independent bar.
@@ -140,8 +160,8 @@ add button shows the selected pattern's name, for example
 
 Select a bar to move, replace or remove it. Double-click a bar to seek while
 the transport is active. The highlighted bar follows playback. Switching
-tabs, editing clips or changing the bar order stops playback. Editing a linked
-named pattern also stops playback. Press Play to hear the updated sequence.
+tabs, editing clips, changing the bar order or editing a linked pattern
+in the clip arrangement stops playback. Press Play to hear the updated sequence.
 When the Playlist contains audio clips, changing tempo also restarts playback
 on the next press of Play. Each bar edit is one undo action.
 
@@ -149,7 +169,7 @@ on the next press of Play. Each bar edit is one undo action.
 
 Choose **File → Export WAV**, enter a new destination path, and select
 **16-bit PCM** (default), **24-bit PCM**, or **32-bit float**. Export captures
-the current edits, including unsaved ones. It mixes audio clips, pattern bars
+the current edits, including unsaved ones. It mixes audio clips, the pattern arrangement
 and any sample tails.
 The stereo WAV uses the project sample rate.
 

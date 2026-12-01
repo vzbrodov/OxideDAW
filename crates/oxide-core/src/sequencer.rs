@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 pub const TRACKS: usize = 4;
 pub const STEPS: usize = 16;
+pub const PATTERN_LANES: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PatternData")]
@@ -26,7 +27,12 @@ pub enum ArrangementBar {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackBar {
     Main {},
-    Variation { pattern: Pattern },
+    Variation {
+        pattern: Pattern,
+    },
+    Layers {
+        patterns: Box<[Pattern; PATTERN_LANES]>,
+    },
     Rest {},
 }
 
@@ -88,8 +94,24 @@ pub struct Trigger {
 }
 
 pub enum SequenceEvent {
-    Step { step: usize, offset: usize },
+    Step {
+        step: usize,
+        offset: usize,
+        loop_restart_frame: Option<u64>,
+    },
     Trigger(Trigger),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl LoopRange {
+    pub fn contains(self, step: usize) -> bool {
+        (self.start..self.end).contains(&step)
+    }
 }
 
 pub struct Transport {
@@ -101,6 +123,7 @@ pub struct Transport {
     anchor_frame: u64,
     playing: bool,
     looping: bool,
+    loop_range: Option<LoopRange>,
 }
 
 impl Transport {
@@ -121,6 +144,7 @@ impl Transport {
             anchor_frame: 0,
             playing: false,
             looping: true,
+            loop_range: None,
         })
     }
 
@@ -132,13 +156,16 @@ impl Transport {
     }
     pub fn stop(&mut self) {
         self.playing = false;
-        self.position = 0;
-        self.next_step = 0;
         self.anchor_step = 0.0;
         self.anchor_frame = 0;
+        self.next_step = self.loop_range.map_or(0, |range| range.start as u64);
+        self.position = self.step_frame(self.next_step);
     }
     pub fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
+        if !looping {
+            self.loop_range = None;
+        }
     }
     pub fn position(&self) -> u64 {
         self.position
@@ -147,12 +174,36 @@ impl Transport {
         self.playing
     }
 
+    pub fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    pub fn set_loop_range(
+        &mut self,
+        range: LoopRange,
+        bars: &[PlaybackBar],
+    ) -> Result<(), &'static str> {
+        if range.start >= range.end || range.end > sequence_step_count(bars) {
+            return Err("Loop range must be inside the sequence");
+        }
+        self.loop_range = Some(range);
+        self.looping = true;
+        self.seek_sequence_step(range.start, bars)
+    }
+
+    pub fn clear_loop_range(&mut self) {
+        self.loop_range = None;
+    }
+
     /// Change tempo without moving the playhead in musical time or retriggering hits.
     /// Already sounding samples keep their original playback rate.
     pub fn set_bpm(&mut self, bpm: f64) -> Result<(), &'static str> {
         Self::new(self.sample_rate, bpm)?;
         if bpm == self.bpm {
             return Ok(());
+        }
+        if self.loop_range.is_some() {
+            return Err("Restart the loop range to change tempo");
         }
         self.anchor_step = if self.step_frame(self.next_step) == self.position {
             self.next_step as f64
@@ -181,6 +232,9 @@ impl Transport {
         if step >= sequence_step_count(bars) {
             return Err("Step is outside the sequence");
         }
+        if self.loop_range.is_some_and(|range| !range.contains(step)) {
+            return Err("Step is outside the loop range");
+        }
         self.position = (step as f64 * self.sample_rate as f64 * 15.0 / self.bpm).round() as u64;
         self.anchor_frame = 0;
         self.anchor_step = 0.0;
@@ -190,9 +244,18 @@ impl Transport {
 
     /// Continuous musical position, including completed loops.
     pub fn position_steps(&self) -> f64 {
-        self.anchor_step
+        let step = self.anchor_step
             + (self.position as f64 - self.anchor_frame as f64) * self.bpm
-                / (self.sample_rate as f64 * 15.0)
+                / (self.sample_rate as f64 * 15.0);
+        if let Some(range) = self.loop_range {
+            let start = range.start as f64;
+            start
+                + (step - start)
+                    .max(0.0)
+                    .rem_euclid((range.end - range.start) as f64)
+        } else {
+            step
+        }
     }
 
     pub fn step_frame(&self, step: u64) -> u64 {
@@ -251,28 +314,39 @@ impl Transport {
             if frame >= end {
                 break;
             }
-            let sequence_step = self.next_step % total_steps;
+            let (sequence_step, loop_restart_frame) = if let Some(range) = self.loop_range {
+                let start = range.start as u64;
+                let step = start + (self.next_step - start) % (range.end - range.start) as u64;
+                let restart = (step == start).then(|| self.step_frame(start));
+                (step, restart)
+            } else {
+                (self.next_step % total_steps, None)
+            };
             self.next_step += 1;
             let offset = frame.saturating_sub(self.position) as usize;
             emit(SequenceEvent::Step {
                 step: sequence_step as usize,
                 offset,
+                loop_restart_frame,
             });
-            let pattern = match bars.get((sequence_step / STEPS as u64) as usize) {
+            let patterns = match bars.get((sequence_step / STEPS as u64) as usize) {
                 Some(PlaybackBar::Rest {}) => continue,
-                Some(PlaybackBar::Variation { pattern }) => pattern,
-                Some(PlaybackBar::Main {}) | None => main,
+                Some(PlaybackBar::Layers { patterns }) => patterns.as_slice(),
+                Some(PlaybackBar::Variation { pattern }) => std::slice::from_ref(pattern),
+                Some(PlaybackBar::Main {}) | None => std::slice::from_ref(main),
             };
             let step = (sequence_step % STEPS as u64) as usize;
-            for (track, steps) in pattern.steps.iter().enumerate() {
-                let velocity = steps[step];
-                if velocity != 0 {
-                    emit(SequenceEvent::Trigger(Trigger {
-                        track,
-                        step,
-                        velocity,
-                        offset,
-                    }));
+            for pattern in patterns {
+                for (track, steps) in pattern.steps.iter().enumerate() {
+                    let velocity = steps[step];
+                    if velocity != 0 {
+                        emit(SequenceEvent::Trigger(Trigger {
+                            track,
+                            step,
+                            velocity,
+                            offset,
+                        }));
+                    }
                 }
             }
         }

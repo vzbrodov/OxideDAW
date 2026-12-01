@@ -270,7 +270,14 @@ fn summary(project: &Project) -> Value {
     let tracks: Vec<_> = project.tracks.iter().map(|track| json!({
         "id":track.id,"name":display_name(&track.name),"sampleAssigned":track.sample.is_some()
     })).collect();
+    let (bars, clips) = project
+        .pattern_timeline
+        .as_ref()
+        .map_or((project.arrangement.len(), 0), |timeline| {
+            (timeline.bar_count(), timeline.clips.len())
+        });
     json!({"name":display_name(&project.name),"formatVersion":project.format_version,
         "bpm":project.bpm,"sampleRate":project.sample_rate,"masterVolume":project.master_volume,
-        "tracks":tracks,"namedPatternCount":project.patterns.len(),"arrangementBars":project.arrangement.len()})
+        "tracks":tracks,"namedPatternCount":project.patterns.len(),"arrangementBars":bars,
+        "patternClipCount":clips})
 }

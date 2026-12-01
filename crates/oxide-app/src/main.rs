@@ -157,7 +157,21 @@ fn run() -> Result<()> {
                 };
                 println!("Track {}: {} — {media}", track.id, track.name);
             }
-            if !project.arrangement.is_empty() {
+            if let Some(timeline) = &project.pattern_timeline {
+                println!(
+                    "Arrangement: {} bars, {} pattern clips",
+                    timeline.bar_count(),
+                    timeline.clips.len()
+                );
+                for clip in &timeline.clips {
+                    println!(
+                        "Pattern clip {}: lane {}, step {}",
+                        clip.id,
+                        clip.lane + 1,
+                        clip.start_step
+                    );
+                }
+            } else if !project.arrangement.is_empty() {
                 println!("Arrangement: {} bars", project.arrangement.len());
             }
             for pattern in &project.patterns {
@@ -211,6 +225,7 @@ fn run() -> Result<()> {
                 PlaylistStart {
                     audio: playlist,
                     step: 0,
+                    loop_range: None,
                 },
                 project.bpm,
                 device,
