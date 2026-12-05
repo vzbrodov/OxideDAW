@@ -1,5 +1,6 @@
 //! Shared control-thread editing API. One successful batch is one undo action.
 use crate::{
+    notes::Note,
     project::{
         AudioClip, NamedPattern, NoteTrack, PatternClip, PatternTimeline, ProjectResult,
         MAX_NOTES_PER_TRACK, MAX_PLAYLIST_BARS,
@@ -7,7 +8,6 @@ use crate::{
     sequencer::{ArrangementBar, Pattern, STEPS},
     Project,
 };
-use oxide_midi::Note;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::PathBuf};
 

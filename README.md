@@ -150,8 +150,8 @@ Export mixes the pattern arrangement and audio clips, including any ringing samp
 Each format writes stereo audio at the project's sample rate.
 The default is 16-bit PCM (`pcm16`).
 All formats use the same master output limited to the range −1 to +1.
-Export uses the saved BPM,
-step velocities and master volume without opening an audio device. Unassigned
+Export uses the saved BPM, step velocities, notes and master volume without
+opening an audio device. Unassigned
 tracks are silent. Missing assigned media causes an error.
 
 ### Editing a beat
@@ -188,7 +188,8 @@ for bar definitions and v1/v2 compatibility. Use the Rhythm panel or
 arrangement playback and WAV export both use the referenced patterns.
 
 `set_pattern_notes` stores a track's MIDI notes in the main or a named pattern.
-The current playback and WAV export use the step grid and Playlist audio.
+Playback and WAV export pitch the assigned track sample for each note. MIDI
+pitch 60 plays the original pitch, and the note duration limits each voice.
 See [the note fields and limits](docs/project-format.md) for the command format.
 
 **OxideDAW** is an independent, general-purpose, cross-platform Digital Audio Workstation built for musicians, producers, sound designers, and composers on Windows and Linux. 

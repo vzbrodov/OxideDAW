@@ -1,5 +1,6 @@
 //! Four-track offline/realtime renderer with bounded polyphony and no render-time allocation.
 use crate::playlist::{ClipPlayer, PlaylistAudio};
+use oxide_core::notes::NoteSequence;
 use oxide_core::sequencer::{LoopRange, Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
@@ -7,21 +8,49 @@ pub const VOICES_PER_TRACK: usize = 8;
 
 struct Track {
     sample: AudioSample,
-    voices: [SamplerVoice; VOICES_PER_TRACK],
+    voices: [Voice; VOICES_PER_TRACK],
     next_voice: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    sampler: SamplerVoice,
+    gate: Option<Gate>,
+}
+
+#[derive(Clone, Copy)]
+struct Gate {
+    end_tick: u64,
+    end_frame: u64,
+}
+
+impl Voice {
+    fn expire(&mut self, frame: u64) {
+        if self.gate.is_some_and(|gate| frame >= gate.end_frame) {
+            *self = Self::default();
+        }
+    }
+}
+
 impl Track {
-    fn trigger(&mut self, velocity: u8) {
+    fn trigger(&mut self, velocity: u8, ratio: f64, gate: Option<Gate>) {
         // Round-robin stealing replaces the oldest trigger when the pool is full.
-        self.voices[self.next_voice].trigger(velocity);
+        let voice = &mut self.voices[self.next_voice];
+        voice.sampler.trigger_pitched(velocity, ratio);
+        voice.gate = gate;
         self.next_voice = (self.next_voice + 1) % VOICES_PER_TRACK;
     }
 
-    fn mix(&mut self, rate: u32) -> [f32; 2] {
+    fn clear(&mut self) {
+        self.voices.fill(Voice::default());
+        self.next_voice = 0;
+    }
+
+    fn mix(&mut self, rate: u32, frame: u64) -> [f32; 2] {
         let mut sum = [0.0; 2];
         for voice in &mut self.voices {
-            let frame = voice.next_frame(&self.sample, rate);
+            voice.expire(frame);
+            let frame = voice.sampler.next_frame(&self.sample, rate);
             sum[0] += frame[0];
             sum[1] += frame[1];
         }
@@ -31,6 +60,7 @@ impl Track {
 
 pub struct PatternRenderer {
     pattern: Pattern,
+    notes: NoteSequence,
     transport: Transport,
     tracks: [Track; TRACKS],
     clips: ClipPlayer,
@@ -58,10 +88,11 @@ impl PatternRenderer {
         let transport = Transport::new(sample_rate, bpm)?;
         Ok(Self {
             pattern,
+            notes: NoteSequence::default(),
             transport,
             tracks: samples.map(|sample| Track {
                 sample,
-                voices: [SamplerVoice::default(); VOICES_PER_TRACK],
+                voices: [Voice::default(); VOICES_PER_TRACK],
                 next_voice: 0,
             }),
             clips: ClipPlayer::default(),
@@ -74,6 +105,10 @@ impl PatternRenderer {
 
     pub(crate) fn set_playlist(&mut self, audio: PlaylistAudio) {
         self.clips = ClipPlayer::new(audio, self.sample_rate, self.transport.bpm());
+    }
+
+    pub(crate) fn set_notes(&mut self, notes: NoteSequence) {
+        self.notes = notes;
     }
 
     pub(crate) fn set_loop_range(
@@ -105,8 +140,7 @@ impl PatternRenderer {
     }
     fn clear_voices(&mut self) {
         for track in &mut self.tracks {
-            track.voices.fill(SamplerVoice::default());
-            track.next_voice = 0;
+            track.clear();
         }
     }
     pub fn set_looping(&mut self, looping: bool) {
@@ -114,7 +148,16 @@ impl PatternRenderer {
     }
 
     pub fn set_bpm(&mut self, bpm: f64) -> Result<(), &'static str> {
-        self.transport.set_bpm(bpm)
+        let changed = bpm != self.transport.bpm();
+        self.transport.set_bpm(bpm)?;
+        if changed {
+            for voice in self.tracks.iter_mut().flat_map(|track| &mut track.voices) {
+                if let Some(gate) = &mut voice.gate {
+                    gate.end_frame = self.transport.tick_frame(gate.end_tick);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Seeking cuts existing tails; it never starts a paused/stopped transport.
@@ -155,7 +198,7 @@ impl PatternRenderer {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err("Volume must be between 0 and 1");
         }
-        self.transport.set_bpm(bpm)?;
+        self.set_bpm(bpm)?;
         self.pattern = pattern;
         self.volume = volume;
         Ok(())
@@ -184,10 +227,17 @@ impl PatternRenderer {
         let rate = self.sample_rate;
         let volume = self.volume;
         let peaks = &mut self.peaks;
-        self.transport
-            .process_sequence(output.len(), &self.pattern, arrangement, |event| {
+        let start = self.transport.position();
+        self.transport.process_sequence_with_notes(
+            output.len(),
+            &self.pattern,
+            arrangement,
+            &self.notes,
+            |event| {
                 let offset = match &event {
-                    SequenceEvent::Step { offset, .. } => *offset,
+                    SequenceEvent::Step { offset, .. } | SequenceEvent::Note { offset, .. } => {
+                        *offset
+                    }
                     SequenceEvent::Trigger(trigger) => trigger.offset,
                 };
                 mix(
@@ -196,6 +246,7 @@ impl PatternRenderer {
                     rate,
                     volume,
                     peaks,
+                    start + cursor as u64,
                     &mut output[cursor..offset],
                 );
                 cursor = offset;
@@ -207,19 +258,47 @@ impl PatternRenderer {
                     } => {
                         if let Some(frame) = loop_restart_frame {
                             for track in &mut *tracks {
-                                track.voices.fill(SamplerVoice::default());
-                                track.next_voice = 0;
+                                track.clear();
                             }
                             clips.seek(step, frame);
                         }
                         clips.start_step(step);
                     }
                     SequenceEvent::Trigger(trigger) => {
-                        tracks[trigger.track].trigger(trigger.velocity);
+                        tracks[trigger.track].trigger(trigger.velocity, 1.0, None);
+                    }
+                    SequenceEvent::Note {
+                        track,
+                        velocity,
+                        rate_ratio,
+                        end_tick,
+                        end_frame,
+                        ..
+                    } => {
+                        tracks[track].trigger(
+                            velocity,
+                            rate_ratio,
+                            Some(Gate {
+                                end_tick,
+                                end_frame,
+                            }),
+                        );
                     }
                 }
-            });
-        mix(tracks, clips, rate, volume, peaks, &mut output[cursor..]);
+            },
+        );
+        mix(
+            tracks,
+            clips,
+            rate,
+            volume,
+            peaks,
+            start + cursor as u64,
+            &mut output[cursor..],
+        );
+        for voice in tracks.iter_mut().flat_map(|track| &mut track.voices) {
+            voice.expire(self.transport.position());
+        }
     }
 
     /// After the one-shot boundary, return only frames with remaining voices.
@@ -230,7 +309,7 @@ impl PatternRenderer {
             if !self
                 .tracks
                 .iter()
-                .any(|track| track.voices.iter().any(SamplerVoice::is_active))
+                .any(|track| track.voices.iter().any(|voice| voice.sampler.is_active()))
                 && !self.clips.is_active()
             {
                 return index;
@@ -241,6 +320,7 @@ impl PatternRenderer {
                 self.sample_rate,
                 self.volume,
                 &mut self.peaks,
+                self.transport.position(),
                 std::slice::from_mut(frame),
             );
         }
@@ -254,12 +334,13 @@ fn mix(
     rate: u32,
     volume: f32,
     peaks: &mut [f32; TRACKS + 2],
+    start_frame: u64,
     output: &mut [[f32; 2]],
 ) {
-    for frame in output {
+    for (offset, frame) in output.iter_mut().enumerate() {
         let mut sum = [0.0; 2];
         for (index, track) in tracks.iter_mut().enumerate() {
-            let value = track.mix(rate);
+            let value = track.mix(rate, start_frame + offset as u64);
             peaks[index] = peaks[index].max(value[0].abs()).max(value[1].abs());
             sum[0] += value[0];
             sum[1] += value[1];
@@ -349,6 +430,60 @@ mod tests {
         renderer.play();
         renderer.render(&mut output[..1]);
         assert_eq!(output[0], [0.0625; 2]);
+    }
+
+    #[test]
+    fn note_gates_follow_tempo_and_transport_across_blocks() {
+        let project = oxide_core::Project {
+            note_tracks: vec![oxide_core::project::NoteTrack {
+                track_id: 1,
+                notes: vec![oxide_core::notes::Note {
+                    pitch: 60,
+                    velocity: 127,
+                    start_tick: 4,
+                    duration_ticks: 480,
+                }],
+            }],
+            ..oxide_core::Project::default()
+        };
+        let mut renderer = PatternRenderer::new(
+            samples(&[0.25; 64], 1),
+            project.pattern.clone(),
+            480,
+            120.0,
+            1.0,
+        )
+        .unwrap();
+        renderer.set_notes(project.pattern_notes(None).unwrap());
+        renderer.play();
+        let mut frame = [[0.0; 2]; 1];
+        renderer.render(&mut frame);
+        assert_eq!(frame, [[0.0; 2]]);
+        renderer.render(&mut frame);
+        assert_eq!(frame, [[0.25; 2]]);
+        renderer.pause();
+        renderer.render(&mut frame);
+        assert_eq!(frame, [[0.0; 2]]);
+        renderer.set_bpm(60.0).unwrap();
+        renderer.play();
+        let mut output = [[0.0; 2]; 239];
+        renderer.render(&mut output);
+        assert_eq!(&output[..238], &[[0.25; 2]; 238]);
+        assert_eq!(output[238], [0.0; 2]);
+        renderer.seek_step(1).unwrap();
+        renderer.render(&mut frame);
+        assert_eq!(frame, [[0.0; 2]]);
+        renderer.stop();
+        renderer.play();
+        renderer.render(&mut output[..3]);
+        assert_eq!(&output[..3], &[[0.0; 2], [0.0; 2], [0.25; 2]]);
+
+        renderer.set_bpm(120.0).unwrap();
+        renderer
+            .set_loop_range(LoopRange { start: 0, end: 1 }, &[])
+            .unwrap();
+        renderer.render(&mut output[..62]);
+        assert_eq!(&output[59..62], &[[0.25; 2], [0.0; 2], [0.25; 2]]);
     }
 
     #[test]

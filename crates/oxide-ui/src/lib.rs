@@ -17,6 +17,7 @@ use oxide_audio::playback::{Playback, PlaybackCommand, PlaylistStart};
 use oxide_audio::playlist::PlaylistAudio;
 use oxide_core::{
     edit::EditCommand,
+    notes::NoteSequence,
     project::ProjectResult,
     sequencer::{ArrangementBar, Pattern, PlaybackBar, STEPS, TRACKS},
 };
@@ -80,6 +81,7 @@ struct Workspace {
     playlist: playlist::PlaylistView,
     selected_bar: usize,
     playback_bars: Vec<PlaybackBar>,
+    playback_notes: NoteSequence,
     playback_clips: Vec<oxide_core::project::AudioClip>,
     playback_bpm: f64,
     selected_pattern: Option<u64>,
@@ -136,6 +138,7 @@ impl Workspace {
             playlist: playlist::PlaylistView::default(),
             selected_bar: 0,
             playback_bars: Vec::new(),
+            playback_notes: NoteSequence::default(),
             playback_clips: Vec::new(),
             playback_bpm: bpm,
             selected_pattern: None,
@@ -256,6 +259,17 @@ impl Workspace {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let project = self.session.editor.project();
+        if self.playback.is_some()
+            && self.transport_notes().as_ref().ok() != Some(&self.playback_notes)
+        {
+            self.playback = None;
+            self.playing = false;
+            self.notice(
+                "Notes changed. Press Play to hear the updated notes.",
+                false,
+            );
+            return;
+        }
         if self.arrangement_mode
             && self.playback.is_some()
             && (project.playback_bars().as_ref().ok() != Some(&self.playback_bars)
@@ -302,6 +316,15 @@ impl Workspace {
                 self.playback = None;
                 self.playing = false;
             }
+        }
+    }
+
+    fn transport_notes(&self) -> ProjectResult<NoteSequence> {
+        let project = self.session.editor.project();
+        if self.arrangement_mode {
+            project.arrangement_notes()
+        } else {
+            project.pattern_notes(self.selected_pattern)
         }
     }
 
@@ -374,12 +397,20 @@ impl Workspace {
         } else {
             PlaylistAudio::default()
         };
+        let notes = match self.transport_notes() {
+            Ok(notes) => notes,
+            Err(error) => {
+                self.notice(format!("Cannot prepare notes: {error}"), true);
+                return;
+            }
+        };
         match Playback::start_playlist(
             samples,
             self.transport_pattern().clone(),
             bars.clone(),
             PlaylistStart {
                 audio: playlist,
+                notes: notes.clone(),
                 step: if self.arrangement_mode {
                     self.playlist.cursor_step
                 } else {
@@ -402,6 +433,7 @@ impl Workspace {
                 }
                 self.playback = Some(playback);
                 self.playback_bars = bars;
+                self.playback_notes = notes;
                 self.playback_clips.clone_from(&project.audio_clips);
                 self.playback_bpm = project.bpm;
                 self.playing = true;

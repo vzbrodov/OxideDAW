@@ -126,6 +126,64 @@ fn pattern_notes_migrate_edit_and_reopen_through_cli() {
 }
 
 #[test]
+fn export_mixes_pitched_notes_at_fractional_steps_in_playlist_clips() {
+    let fixture = Fixture::new();
+    fixture.wave_samples(1, &[1024, 2048, 3072, 4096, 5120, 6144, 7168]);
+    let mut project = Project {
+        bpm: 120.0,
+        sample_rate: 8000,
+        master_volume: 1.0,
+        ..Project::default()
+    };
+    project.tracks[0].sample = Some("sample.wav".into());
+    project
+        .save_new(&fixture.0.join("beat.oxide.json"))
+        .unwrap();
+    let change = fixture.edit(concat!(
+        r#"{"command":"set_pattern_notes","track_id":1,"notes":[{"pitch":60,"velocity":127,"start_tick":6,"duration_ticks":1}]}"#,
+        "\n",
+        r#"{"command":"add_pattern","pattern_id":42,"name":"Octave"}"#,
+        "\n",
+        r#"{"command":"set_pattern_notes","pattern_id":42,"track_id":1,"notes":[{"pitch":72,"velocity":127,"start_tick":6,"duration_ticks":1}]}"#,
+        "\nsave\nquit\n"
+    ));
+    assert!(change.status.success(), "{change:?}");
+    let export = |file: &str| {
+        let result = fixture.run(&[
+            "project-export",
+            "beat.oxide.json",
+            file,
+            "--format",
+            "float32",
+        ]);
+        assert!(result.status.success(), "{result:?}");
+        oxide_dsp::sample::AudioSample::load(&fixture.0.join(file))
+            .unwrap()
+            .samples
+    };
+    let mut expected = vec![[0.0; 2]; 16_000];
+    for (frame, value) in expected[25..].iter_mut().zip([1, 2, 3, 4]) {
+        frame.fill(value as f32 / 32.0);
+    }
+    assert_eq!(export("main.wav"), expected.as_flattened());
+
+    let arranged = fixture.edit(concat!(
+        "[", r#"{"command":"convert_arrangement_to_pattern_clips"}"#, ",",
+        r#"{"command":"add_pattern_clip","clip":{"id":2,"lane":2,"start_step":0,"source":{"type":"pattern","pattern_id":42}}}"#, ",",
+        r#"{"command":"add_pattern_clip","clip":{"id":3,"lane":1,"start_step":1,"source":{"type":"pattern","pattern_id":42}}}"#,
+        "]\nsave\nquit\n"
+    ));
+    assert!(arranged.status.success(), "{arranged:?}");
+    expected.resize(32_000, [0.0; 2]);
+    for start in [25, 1025] {
+        for (frame, value) in expected[start..].iter_mut().zip([1, 3, 5, 7]) {
+            *frame = frame.map(|channel| channel + value as f32 / 32.0);
+        }
+    }
+    assert_eq!(export("playlist.wav"), expected.as_flattened());
+}
+
+#[test]
 fn packed_project_renders_identically_after_move() {
     let fixture = Fixture::new();
     let root = &fixture.0;

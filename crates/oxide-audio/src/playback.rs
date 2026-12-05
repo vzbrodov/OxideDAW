@@ -2,6 +2,7 @@
 use crate::pattern::PatternRenderer;
 use crate::playlist::PlaylistAudio;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use oxide_core::notes::NoteSequence;
 use oxide_core::sequencer::{sequence_step_count, LoopRange, Pattern, PlaybackBar, TRACKS};
 use oxide_dsp::sample::AudioSample;
 use ringbuf::{
@@ -18,6 +19,7 @@ const COMMAND_CAPACITY: usize = 64;
 #[derive(Default)]
 pub struct PlaylistStart {
     pub audio: PlaylistAudio,
+    pub notes: NoteSequence,
     pub step: usize,
     pub loop_range: Option<LoopRange>,
 }
@@ -214,6 +216,7 @@ impl Playback {
                     .extend_arrangement(&mut arrangement, rate, bpm)?;
                 let mut renderer = PatternRenderer::new(samples, pattern, rate, bpm, volume)?;
                 renderer.set_playlist(playlist.audio);
+                renderer.set_notes(playlist.notes);
                 let (step, range) = fit_playlist_position(
                     playlist.step,
                     loop_range,
@@ -646,13 +649,22 @@ mod tests {
     #[test]
     fn looped_playback_matches_unrolled_export_at_fractional_tempo() {
         use crate::export::{export_project_as, WavEncoding};
-        use oxide_core::{sequencer::ArrangementBar, Project};
+        use oxide_core::{notes::Note, project::NoteTrack, sequencer::ArrangementBar, Project};
 
         let mut project = Project {
             sample_rate: 8000,
             bpm: 937.25,
             master_volume: 1.0,
             arrangement: vec![ArrangementBar::Main {}, ArrangementBar::Rest {}],
+            note_tracks: vec![NoteTrack {
+                track_id: 1,
+                notes: vec![Note {
+                    pitch: 72,
+                    velocity: 127,
+                    start_tick: 3838,
+                    duration_ticks: 2,
+                }],
+            }],
             ..Project::default()
         };
         // A fractional number of frames per step forces rounding across loops.
@@ -671,22 +683,30 @@ mod tests {
             project.master_volume,
         )
         .unwrap();
+        renderer.set_notes(project.arrangement_notes().unwrap());
         renderer.play();
         let mut source = Source::Pattern {
             renderer: Box::new(renderer),
             arrangement: project.playback_bars().unwrap(),
         };
-        let frame_at = |step: usize| (step as f64 * 8000.0 * 15.0 / project.bpm).round() as usize;
+        let frame_at = |step: f64| (step * 8000.0 * 15.0 / project.bpm).round() as usize;
         const LOOPS: usize = 128;
-        let mut live = vec![[0.0; 2]; frame_at(32 * LOOPS)];
+        let mut live = vec![[0.0; 2]; frame_at((32 * LOOPS) as f64)];
         // Start the second callback exactly on the last trigger of the first bar.
-        let (first, rest) = live.split_at_mut(frame_at(15));
+        let (first, rest) = live.split_at_mut(frame_at(15.0));
         source.render(first);
         for block in rest.chunks_mut(127) {
             source.render(block);
         }
         let expected: Vec<_> = (0..LOOPS)
-            .flat_map(|i| [frame_at(i * 32), frame_at(i * 32 + 15)])
+            .flat_map(|i| {
+                let begin = (i * 32) as f64;
+                [
+                    frame_at(begin),
+                    frame_at(begin + 15.0),
+                    frame_at(begin + 3838.0 / 240.0),
+                ]
+            })
             .collect();
         let hits: Vec<_> = live
             .iter()

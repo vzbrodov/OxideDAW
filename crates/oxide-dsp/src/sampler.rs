@@ -6,13 +6,19 @@ pub struct SamplerVoice {
     position: f64,
     gain: f32,
     active: bool,
+    rate_ratio: f64,
 }
 
 impl SamplerVoice {
     pub fn trigger(&mut self, velocity: u8) {
+        self.trigger_pitched(velocity, 1.0);
+    }
+
+    pub fn trigger_pitched(&mut self, velocity: u8, rate_ratio: f64) {
         self.position = 0.0;
         self.gain = velocity.min(127) as f32 / 127.0;
-        self.active = velocity != 0;
+        self.rate_ratio = rate_ratio;
+        self.active = velocity != 0 && rate_ratio.is_finite() && rate_ratio > 0.0;
     }
 
     pub fn is_active(&self) -> bool {
@@ -28,7 +34,7 @@ impl SamplerVoice {
         let output = sample
             .frame_at(self.position)
             .map(|value| value * self.gain);
-        self.position += sample.sample_rate as f64 / output_rate as f64;
+        self.position += sample.sample_rate as f64 / output_rate as f64 * self.rate_ratio;
         if self.position >= (sample.samples.len() / sample.channels) as f64 {
             self.active = false;
         }

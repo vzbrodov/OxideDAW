@@ -1,9 +1,9 @@
 //! Versioned project documents. File I/O and validation belong on the control thread.
+use crate::notes::{Note, TICKS_PER_BAR};
 use crate::sequencer::{
     ArrangementBar, Pattern, PlaybackBar, Transport, PATTERN_LANES, STEPS, TRACKS,
 };
 use crate::storage::{parent_directory, write_file};
-use oxide_midi::Note;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -14,8 +14,6 @@ use std::{
 };
 
 pub const FORMAT_VERSION: u32 = 7;
-pub const TICKS_PER_QUARTER: u64 = 960;
-pub const TICKS_PER_BAR: u64 = 4 * TICKS_PER_QUARTER;
 pub const MAX_NOTES_PER_TRACK: usize = 1024;
 const MAX_PROJECT_NOTES: usize = 4096;
 pub const MAX_NAMED_PATTERNS: usize = 256;

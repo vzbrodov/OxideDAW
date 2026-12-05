@@ -1,5 +1,6 @@
 //! Fixed-size 4/4 step sequencer. Scheduling uses absolute sample positions so
 //! rounding never accumulates from one step or loop to the next.
+use crate::notes::{NoteSequence, TICKS_PER_STEP};
 use serde::{Deserialize, Serialize};
 pub const TRACKS: usize = 4;
 pub const STEPS: usize = 16;
@@ -100,6 +101,14 @@ pub enum SequenceEvent {
         loop_restart_frame: Option<u64>,
     },
     Trigger(Trigger),
+    Note {
+        track: usize,
+        velocity: u8,
+        rate_ratio: f64,
+        end_tick: u64,
+        end_frame: u64,
+        offset: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +133,12 @@ pub struct Transport {
     playing: bool,
     looping: bool,
     loop_range: Option<LoopRange>,
+    pending_notes: Option<PendingNotes>,
+}
+
+struct PendingNotes {
+    sequence_step: usize,
+    emitted: [usize; PATTERN_LANES],
 }
 
 impl Transport {
@@ -145,6 +160,7 @@ impl Transport {
             playing: false,
             looping: true,
             loop_range: None,
+            pending_notes: None,
         })
     }
 
@@ -160,6 +176,7 @@ impl Transport {
         self.anchor_frame = 0;
         self.next_step = self.loop_range.map_or(0, |range| range.start as u64);
         self.position = self.step_frame(self.next_step);
+        self.pending_notes = None;
     }
     pub fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
@@ -239,6 +256,7 @@ impl Transport {
         self.anchor_frame = 0;
         self.anchor_step = 0.0;
         self.next_step = step as u64;
+        self.pending_notes = None;
         Ok(())
     }
 
@@ -259,8 +277,16 @@ impl Transport {
     }
 
     pub fn step_frame(&self, step: u64) -> u64 {
+        self.musical_frame(step as f64)
+    }
+
+    pub fn tick_frame(&self, tick: u64) -> u64 {
+        self.musical_frame(tick as f64 / TICKS_PER_STEP as f64)
+    }
+
+    fn musical_frame(&self, step: f64) -> u64 {
         (self.anchor_frame as f64
-            + (step as f64 - self.anchor_step) * self.sample_rate as f64 * 15.0 / self.bpm)
+            + (step - self.anchor_step) * self.sample_rate as f64 * 15.0 / self.bpm)
             .round() as u64
     }
 
@@ -302,6 +328,18 @@ impl Transport {
         frames: usize,
         main: &Pattern,
         bars: &[PlaybackBar],
+        emit: impl FnMut(SequenceEvent),
+    ) {
+        self.process_sequence_with_notes(frames, main, bars, &NoteSequence::default(), emit);
+    }
+
+    /// The prepared note sources and the arrangement stay fixed until the next seek or stop.
+    pub fn process_sequence_with_notes(
+        &mut self,
+        frames: usize,
+        main: &Pattern,
+        bars: &[PlaybackBar],
+        notes: &NoteSequence,
         mut emit: impl FnMut(SequenceEvent),
     ) {
         if !self.playing || frames == 0 {
@@ -309,7 +347,16 @@ impl Transport {
         }
         let total_steps = sequence_step_count(bars) as u64;
         let end = self.position.saturating_add(frames as u64);
-        while self.looping || self.next_step < total_steps {
+        loop {
+            if let Some(mut pending) = self.pending_notes.take() {
+                if !self.emit_step_notes(notes, &mut pending, end, &mut emit) {
+                    self.pending_notes = Some(pending);
+                    break;
+                }
+            }
+            if !self.looping && self.next_step >= total_steps {
+                break;
+            }
             let frame = self.step_frame(self.next_step);
             if frame >= end {
                 break;
@@ -329,6 +376,12 @@ impl Transport {
                 offset,
                 loop_restart_frame,
             });
+            if !notes.is_empty() {
+                self.pending_notes = Some(PendingNotes {
+                    sequence_step: sequence_step as usize,
+                    emitted: [0; PATTERN_LANES],
+                });
+            }
             let patterns = match bars.get((sequence_step / STEPS as u64) as usize) {
                 Some(PlaybackBar::Rest {}) => continue,
                 Some(PlaybackBar::Layers { patterns }) => patterns.as_slice(),
@@ -357,6 +410,48 @@ impl Transport {
                 self.position = end_frame;
                 self.playing = false;
             }
+        }
+    }
+
+    /// Merge the starts on the four lanes without allocating an event buffer.
+    fn emit_step_notes(
+        &self,
+        notes: &NoteSequence,
+        pending: &mut PendingNotes,
+        block_end: u64,
+        emit: &mut impl FnMut(SequenceEvent),
+    ) -> bool {
+        let step_tick = (self.next_step - 1) * TICKS_PER_STEP;
+        let lanes = notes.step_notes(pending.sequence_step);
+        loop {
+            let Some((lane, note)) = lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(lane, notes)| {
+                    notes.get(pending.emitted[lane]).map(|note| (lane, note))
+                })
+                .min_by_key(|(_, note)| note.start_tick % TICKS_PER_STEP)
+            else {
+                return true;
+            };
+            let start_tick = step_tick + note.start_tick % TICKS_PER_STEP;
+            let frame = self.tick_frame(start_tick).max(self.position);
+            if frame >= block_end {
+                return false;
+            }
+            let end_tick = start_tick + note.duration_ticks;
+            let end_frame = self.tick_frame(end_tick);
+            if end_frame > frame {
+                emit(SequenceEvent::Note {
+                    track: note.track,
+                    velocity: note.velocity,
+                    rate_ratio: note.rate_ratio,
+                    end_tick,
+                    end_frame,
+                    offset: (frame - self.position) as usize,
+                });
+            }
+            pending.emitted[lane] += 1;
         }
     }
 }

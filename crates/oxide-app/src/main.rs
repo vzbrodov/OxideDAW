@@ -218,12 +218,18 @@ fn run() -> Result<()> {
             } else {
                 PlaylistAudio::default()
             };
+            let notes = if arrangement_mode {
+                project.arrangement_notes()?
+            } else {
+                project.pattern_notes(None)?
+            };
             let playback = Playback::start_playlist(
                 samples,
                 project.pattern,
                 arrangement,
                 PlaylistStart {
                     audio: playlist,
+                    notes,
                     step: 0,
                     loop_range: None,
                 },

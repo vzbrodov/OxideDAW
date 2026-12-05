@@ -2,6 +2,7 @@
 use crate::pattern::PatternRenderer;
 use crate::playlist::PlaylistAudio;
 use oxide_core::{
+    notes::NoteSequence,
     sequencer::{PlaybackBar, TRACKS},
     storage::write_file,
     Project,
@@ -56,6 +57,7 @@ pub fn export_pattern(
         samples,
         &[],
         PlaylistAudio::default(),
+        project.pattern_notes(None).map_err(project_error)?,
         destination,
         WavEncoding::Pcm16,
     )
@@ -117,7 +119,20 @@ fn export_playlist(
     playlist
         .extend_arrangement(&mut bars, project.sample_rate, project.bpm)
         .map_err(io::Error::other)?;
-    export(project, samples, &bars, playlist, destination, encoding)
+    let notes = project.arrangement_notes().map_err(project_error)?;
+    export(
+        project,
+        samples,
+        &bars,
+        playlist,
+        notes,
+        destination,
+        encoding,
+    )
+}
+
+fn project_error(error: Box<dyn std::error::Error>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
 }
 
 fn export(
@@ -125,6 +140,7 @@ fn export(
     samples: [AudioSample; TRACKS],
     arrangement: &[PlaybackBar],
     playlist: PlaylistAudio,
+    notes: NoteSequence,
     destination: &Path,
     encoding: WavEncoding,
 ) -> io::Result<()> {
@@ -139,6 +155,7 @@ fn export(
     )
     .map_err(io::Error::other)?;
     renderer.set_playlist(playlist);
+    renderer.set_notes(notes);
     renderer.set_looping(false);
     let sequence_frames = renderer.sequence_end_frame(arrangement);
     if sequence_frames > max_frames {

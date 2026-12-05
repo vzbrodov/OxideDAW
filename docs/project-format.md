@@ -32,8 +32,13 @@ on-disk format; no migration from that scaffold is provided.
 Each note has integer `pitch` (0–127), `velocity` (1–127), `start_tick` and
 `duration_ticks`. Positions are zero-based with 960 ticks per quarter note.
 Notes may overlap and must have positive duration. The last note may end at
-tick 3840, the end of a 4/4 bar. The current playback and WAV export render the
-step grid and Playlist audio. Stored notes are available through `project-edit`.
+tick 3840, the end of a 4/4 bar. Playback and WAV export use the assigned track
+sample for notes and steps. Pitch 60 plays the sample at its original pitch.
+Each note starts the sample from the beginning at the pitch and velocity
+specified, then stops at the note end or sample end, whichever comes first.
+Steps and notes share the eight voices on each track. A new trigger replaces
+the next voice in rotation. Pattern bars and Playlist clips play the notes of
+their source pattern at the instance's position.
 
 ## Media paths
 
@@ -106,8 +111,10 @@ count is the number of frames per channel.
 at the audio device's sample rate. Voice tails can overlap the wrap into
 the first bar. In this mode, `seek` counts steps across bars starting at zero.
 Seeking cuts existing pattern tails, resumes any audio clip spanning the target,
-and preserves play/pause. Restart Playlist playback to change tempo when clips
-are present.
+and preserves play/pause. Notes whose starts precede the destination stay silent
+until their next trigger. Pausing freezes active voices. Tempo changes retime
+note ends while preserving sample pitch. Restart Playlist playback to change
+tempo when audio clips or a selected loop range are active.
 
 ## Editing
 

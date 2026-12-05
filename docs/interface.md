@@ -152,6 +152,11 @@ duplicate it into a free spot immediately after its end or remove it.
 Editing a linked pattern in the Rack updates every instance of that pattern.
 Each clip edit is a single undo action.
 
+Patterns with notes entered through `project-edit` play those notes using
+the assigned samples in both the Pattern transport and the Playlist. Pitch 60
+uses the original sample pitch. Seeking starts from notes at or after the
+destination, and a selected loop range cuts active notes at its boundary.
+
 The bar editor is available before conversion. The
 add button shows the selected pattern's name, for example
 **+ Verse**. It inserts a bar that follows edits to that pattern.
@@ -169,8 +174,8 @@ on the next press of Play. Each bar edit is one undo action.
 
 Choose **File → Export WAV**, enter a new destination path, and select
 **16-bit PCM** (default), **24-bit PCM**, or **32-bit float**. Export captures
-the current edits, including unsaved ones. It mixes audio clips, the pattern arrangement
-and any sample tails.
+the current edits, including unsaved ones. It mixes audio clips, pattern
+steps and notes, and any step sample tails.
 The stereo WAV uses the project sample rate.
 
 Export runs in the background and reports completion in the status bar.
