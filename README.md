@@ -187,6 +187,10 @@ for bar definitions and v1/v2 compatibility. Use the Rhythm panel or
 `project-edit` to create, edit and reuse named patterns in arrangement bars. Live
 arrangement playback and WAV export both use the referenced patterns.
 
+`set_pattern_notes` stores a track's MIDI notes in the main or a named pattern.
+The current playback and WAV export use the step grid and Playlist audio.
+See [the note fields and limits](docs/project-format.md) for the command format.
+
 **OxideDAW** is an independent, general-purpose, cross-platform Digital Audio Workstation built for musicians, producers, sound designers, and composers on Windows and Linux. 
 
 Whether you are writing orchestral arrangements, recording live acoustic instruments, producing beats, scoring games, or mixing multi-track audio, OxideDAW combines the high-speed pattern-and-clip workflow loved by modern producers with deep multi-track recording and mixing capabilities.

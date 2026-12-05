@@ -1,11 +1,11 @@
-# Project format v6
+# Project format v7
 
 OxideDAW stores projects as UTF-8 JSON. The suggested
 extension is `.oxide.json`. Media is referenced separately and never embedded.
 
 | Field | Meaning |
 | --- | --- |
-| `format_version` | Required integer `6` for new documents. Loading v1–v5 upgrades the project in memory. An explicit save writes v6. |
+| `format_version` | Required integer `7` for new documents. Loading v1–v6 upgrades the project in memory. An explicit save writes v7. |
 | `name` | Nonempty project name. |
 | `bpm` | Finite tempo between 1 and 999. |
 | `sample_rate` | Positive target offline sample rate; must allow at least one frame per step. Live output follows the device's sample rate. |
@@ -16,6 +16,7 @@ extension is `.oxide.json`. Media is referenced separately and never embedded.
 | `tracks[].sample` | UTF-8 path, or `null` when unassigned. |
 | `pattern.steps` | Exactly four arrays of sixteen integer velocities. `0` disables the step; `1..127` triggers a sample. |
 | `patterns` | Optional list of up to 256 named patterns. Each contains a unique nonzero integer `id`, a nonblank `name` of up to 128 UTF-8 bytes, and a `pattern` with the same grid as the main pattern. |
+| `note_tracks`, `patterns[].note_tracks` | Optional note lists for the main or named pattern. Each entry contains a unique `track_id` from `tracks` and a `notes` array of 1–1024 notes. The whole project supports up to 4096 notes. |
 | `arrangement` | Optional list of pattern bars, in playback order. An omitted or empty list uses the main pattern in the first bar when `pattern_timeline` is absent. |
 | `pattern_timeline` | Optional v6 pattern clip arrangement. When present, `arrangement` must be empty. `min_bars` is a minimum song length from 1 to 4096. `clips` contains one-bar pattern instances. |
 | `pattern_timeline.clips[]` | A unique nonzero integer `id`, a zero-based `lane` (0–3), a zero-based `start_step` (0–65520), and a `source` of type `main`, `pattern` or `variation` with the same fields as the corresponding bar type. |
@@ -27,6 +28,12 @@ Project JSON is limited to 16 MiB, including whitespace.
 Unknown fields, invalid array sizes, malformed JSON and out-of-range values are
 rejected. The earlier three-field `Project` Rust scaffold did not define an
 on-disk format; no migration from that scaffold is provided.
+
+Each note has integer `pitch` (0–127), `velocity` (1–127), `start_tick` and
+`duration_ticks`. Positions are zero-based with 960 ticks per quarter note.
+Notes may overlap and must have positive duration. The last note may end at
+tick 3840, the end of a 4/4 bar. The current playback and WAV export render the
+step grid and Playlist audio. Stored notes are available through `project-edit`.
 
 ## Media paths
 
@@ -123,11 +130,12 @@ session-local and capped at 128 actions.
 | `move_pattern_clip` | `clip_id`, `lane` and `start_step`. |
 | `remove_pattern_clip` | `clip_id`. Removes one instance and preserves its source. |
 | `add_pattern` | Unused nonzero `pattern_id`, `name`, and optional `pattern` (a blank grid by default). Supply a grid to copy an existing pattern. |
-| `duplicate_pattern` | `source_pattern_id` (omit or use `null` for the main pattern), unused nonzero `pattern_id`, and `name`. Copies the source grid without changing the arrangement. |
+| `duplicate_pattern` | `source_pattern_id` (omit or use `null` for the main pattern), unused nonzero `pattern_id`, and `name`. Copies the source grid and notes. |
 | `set_pattern_step` | `pattern_id`, `track_id`, zero-based `step` (0..15), `velocity` (0..127) |
+| `set_pattern_notes` | `pattern_id` (omit or use `null` for the main pattern), `track_id`, and `notes`. Replaces that track's note list in the chosen pattern. Use `[]` to clear it. |
 | `rename_pattern` | `pattern_id`, `name` |
 | `remove_pattern` | `pattern_id`. Replace or remove its arrangement bars or clips before deleting it. |
-| `remove_pattern_and_keep_bars` | `pattern_id`. Replaces each linked bar or clip source with an independent variation at the same position. Undo restores the pattern and all its links in one action. |
+| `remove_pattern_and_keep_bars` | `pattern_id`. Replaces each linked bar or clip source with an independent step-grid variation at the same position. For a pattern with notes, remove or replace its links before deleting it. Undo restores the pattern and its links in one action. |
 | `add_audio_clip` | `clip`, an entry with the fields listed under `audio_clips`. |
 | `move_audio_clip` | `clip_id`, `lane`, and `start_step`. |
 | `remove_audio_clip` | `clip_id`. Removes the clip from the Playlist. |

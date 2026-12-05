@@ -71,6 +71,61 @@ impl Fixture {
 }
 
 #[test]
+fn pattern_notes_migrate_edit_and_reopen_through_cli() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("beat.oxide.json");
+    let mut legacy = serde_json::to_value(Project::default()).unwrap();
+    legacy["format_version"] = 6.into();
+    legacy["tracks"][0]["id"] = 17.into();
+    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&path, &legacy_bytes).unwrap();
+    let original = Project::load(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+
+    let batch = r#"[{"command":"set_pattern_notes","track_id":17,"notes":[{"pitch":60,"velocity":96,"start_tick":3839,"duration_ticks":1}]},{"command":"duplicate_pattern","pattern_id":42,"name":"Lead"},{"command":"set_arrangement","bars":[{"type":"pattern","pattern_id":42}]}]"#;
+    let undone = fixture.edit(&format!("{batch}\nundo\nsave\nquit\n"));
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(Project::load(&path).unwrap(), original);
+
+    let saved = fixture.edit(&format!("{batch}\nundo\nredo\nsave\nquit\n"));
+    assert!(saved.status.success(), "{saved:?}");
+    let project = Project::load(&path).unwrap();
+    assert_eq!(project.note_tracks[0].track_id, 17);
+    assert_eq!(project.note_tracks[0].notes[0].pitch, 60);
+    assert_eq!(project.patterns[0].note_tracks, project.note_tracks);
+    assert_eq!(
+        project.arrangement,
+        [ArrangementBar::Pattern { pattern_id: 42 }]
+    );
+    let mut mislabeled = serde_json::to_value(&project).unwrap();
+    assert_eq!(mislabeled["format_version"], FORMAT_VERSION);
+    mislabeled["format_version"] = 6.into();
+    assert!(Project::from_json(&mislabeled.to_string()).is_err());
+
+    let invalid = fixture.edit(concat!(
+        "[{\"command\":\"set_bpm\",\"bpm\":120},",
+        "{\"command\":\"set_pattern_notes\",\"pattern_id\":42,\"track_id\":17,\"notes\":[",
+        "{\"pitch\":60,\"velocity\":96,\"start_tick\":3839,\"duration_ticks\":2}]}]\n",
+        "{\"command\":\"remove_pattern_and_keep_bars\",\"pattern_id\":42}\n",
+        "save\nquit\n"
+    ));
+    assert_eq!(invalid.status.code(), Some(1));
+    let errors = String::from_utf8_lossy(&invalid.stderr);
+    assert!(errors.contains("fit within its pattern bar"), "{errors}");
+    assert!(
+        errors.contains("before deleting a pattern with notes"),
+        "{errors}"
+    );
+    assert_eq!(Project::load(&path).unwrap(), project);
+
+    let cleared = fixture.edit("{\"command\":\"set_pattern_notes\",\"pattern_id\":42,\"track_id\":17,\"notes\":[]}\nsave\nquit\n");
+    assert!(cleared.status.success(), "{cleared:?}");
+    let reopened = Project::load(&path).unwrap();
+    assert!(reopened.patterns[0].note_tracks.is_empty());
+    assert_eq!(reopened.note_tracks, project.note_tracks);
+}
+
+#[test]
 fn packed_project_renders_identically_after_move() {
     let fixture = Fixture::new();
     let root = &fixture.0;
@@ -587,6 +642,7 @@ fn pattern_clip_conversion_and_edits_preserve_links_timing_and_trailing_rest() {
         id: 42,
         name: "Verse".into(),
         pattern: named,
+        note_tracks: Vec::new(),
     });
     let mut variation = Pattern::default();
     variation.set(0, 2, 127).unwrap();

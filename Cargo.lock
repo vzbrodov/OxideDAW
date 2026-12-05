@@ -1926,6 +1926,7 @@ dependencies = [
 name = "oxide-core"
 version = "0.1.0"
 dependencies = [
+ "oxide-midi",
  "serde",
  "serde_json",
 ]

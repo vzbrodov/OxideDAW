@@ -5,5 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+oxide-midi = { path = "../oxide-midi" }
 serde.workspace = true
 serde_json.workspace = true

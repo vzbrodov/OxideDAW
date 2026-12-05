@@ -3,6 +3,7 @@ use crate::sequencer::{
     ArrangementBar, Pattern, PlaybackBar, Transport, PATTERN_LANES, STEPS, TRACKS,
 };
 use crate::storage::{parent_directory, write_file};
+use oxide_midi::Note;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -12,7 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
+pub const TICKS_PER_QUARTER: u64 = 960;
+pub const TICKS_PER_BAR: u64 = 4 * TICKS_PER_QUARTER;
+pub const MAX_NOTES_PER_TRACK: usize = 1024;
+const MAX_PROJECT_NOTES: usize = 4096;
 pub const MAX_NAMED_PATTERNS: usize = 256;
 pub const MAX_PATTERN_NAME_BYTES: usize = 128;
 pub const MAX_AUDIO_CLIPS: usize = 256;
@@ -60,6 +65,15 @@ pub struct NamedPattern {
     pub id: u64,
     pub name: String,
     pub pattern: Pattern,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_tracks: Vec<NoteTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteTrack {
+    pub track_id: u64,
+    pub notes: Vec<Note>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +176,8 @@ pub struct Project {
     pub tracks: [Track; TRACKS],
     pub pattern: Pattern,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_tracks: Vec<NoteTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<NamedPattern>,
     /// Empty uses the main pattern by itself.
     #[serde(default)]
@@ -188,6 +204,7 @@ impl Default for Project {
                 sample: None,
             }),
             pattern: Pattern::default(),
+            note_tracks: Vec::new(),
             patterns: Vec::new(),
             arrangement: Vec::new(),
             pattern_timeline: None,
@@ -236,6 +253,8 @@ impl Project {
             return Err("Project may contain at most 256 named patterns");
         }
         let mut ids = HashSet::with_capacity(self.patterns.len());
+        let mut remaining_notes = MAX_PROJECT_NOTES;
+        self.validate_note_tracks(&self.note_tracks, &mut remaining_notes)?;
         for pattern in &self.patterns {
             if pattern.id == 0 || !ids.insert(pattern.id) {
                 return Err("Pattern IDs must be nonzero and unique");
@@ -243,6 +262,7 @@ impl Project {
             if pattern.name.trim().is_empty() || pattern.name.len() > MAX_PATTERN_NAME_BYTES {
                 return Err("Pattern names must be nonempty and at most 128 UTF-8 bytes");
             }
+            self.validate_note_tracks(&pattern.note_tracks, &mut remaining_notes)?;
         }
         for bar in &self.arrangement {
             if let ArrangementBar::Pattern { pattern_id } = bar {
@@ -389,6 +409,48 @@ impl Project {
             .collect()
     }
 
+    fn validate_note_tracks(
+        &self,
+        note_tracks: &[NoteTrack],
+        remaining_notes: &mut usize,
+    ) -> Result<(), &'static str> {
+        if note_tracks.len() > TRACKS {
+            return Err("A pattern may have at most one note list per track");
+        }
+        let mut seen = [false; TRACKS];
+        for note_track in note_tracks {
+            let index = self
+                .tracks
+                .iter()
+                .position(|track| track.id == note_track.track_id)
+                .ok_or("Notes reference an unknown track ID")?;
+            if std::mem::replace(&mut seen[index], true) {
+                return Err("A pattern may have at most one note list per track");
+            }
+            let notes = &note_track.notes;
+            if !(1..=MAX_NOTES_PER_TRACK).contains(&notes.len()) {
+                return Err("A pattern track must contain between 1 and 1024 notes");
+            }
+            *remaining_notes = remaining_notes
+                .checked_sub(notes.len())
+                .ok_or("Project may contain at most 4096 notes")?;
+            for note in notes {
+                if note.pitch > 127 || !(1..=127).contains(&note.velocity) {
+                    return Err("Note pitch must be 0–127 and velocity 1–127");
+                }
+                if note.duration_ticks == 0
+                    || note.start_tick >= TICKS_PER_BAR
+                    || note.duration_ticks > TICKS_PER_BAR - note.start_tick
+                {
+                    return Err(
+                        "A note must have positive duration and fit within its pattern bar",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_json(json: &str) -> ProjectResult<Self> {
         if json.len() > MAX_PROJECT_BYTES {
             return Err(PROJECT_TOO_LARGE.into());
@@ -417,9 +479,17 @@ impl Project {
         {
             return Err("Audio clip regions require project format v5".into());
         }
-        if matches!(project.format_version, 1..=5) {
-            if project.pattern_timeline.is_some() {
-                return Err("Pattern clips require project format v6".into());
+        if matches!(project.format_version, 1..=5) && project.pattern_timeline.is_some() {
+            return Err("Pattern clips require project format v6".into());
+        }
+        if matches!(project.format_version, 1..=6) {
+            if !project.note_tracks.is_empty()
+                || project
+                    .patterns
+                    .iter()
+                    .any(|pattern| !pattern.note_tracks.is_empty())
+            {
+                return Err("Pattern notes require project format v7".into());
             }
             project.format_version = FORMAT_VERSION;
         }

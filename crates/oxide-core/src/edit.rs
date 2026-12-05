@@ -1,11 +1,13 @@
 //! Shared control-thread editing API. One successful batch is one undo action.
 use crate::{
     project::{
-        AudioClip, NamedPattern, PatternClip, PatternTimeline, ProjectResult, MAX_PLAYLIST_BARS,
+        AudioClip, NamedPattern, NoteTrack, PatternClip, PatternTimeline, ProjectResult,
+        MAX_NOTES_PER_TRACK, MAX_PLAYLIST_BARS,
     },
     sequencer::{ArrangementBar, Pattern, STEPS},
     Project,
 };
+use oxide_midi::Note;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::PathBuf};
 
@@ -64,6 +66,11 @@ pub enum EditCommand {
         track_id: u64,
         step: usize,
         velocity: u8,
+    },
+    SetPatternNotes {
+        pattern_id: Option<u64>,
+        track_id: u64,
+        notes: Vec<Note>,
     },
     RenamePattern {
         pattern_id: u64,
@@ -232,6 +239,7 @@ impl ProjectEditor {
                         id: *pattern_id,
                         name: name.clone(),
                         pattern: pattern.clone(),
+                        note_tracks: Vec::new(),
                     });
                 }
                 EditCommand::DuplicatePattern {
@@ -239,14 +247,18 @@ impl ProjectEditor {
                     pattern_id,
                     name,
                 } => {
-                    let pattern = match source_pattern_id {
-                        Some(id) => &candidate.patterns[pattern_index(&candidate, *id)?].pattern,
-                        None => &candidate.pattern,
+                    let (pattern, note_tracks) = match source_pattern_id {
+                        Some(id) => {
+                            let source = &candidate.patterns[pattern_index(&candidate, *id)?];
+                            (&source.pattern, &source.note_tracks)
+                        }
+                        None => (&candidate.pattern, &candidate.note_tracks),
                     };
                     candidate.patterns.push(NamedPattern {
                         id: *pattern_id,
                         name: name.clone(),
                         pattern: pattern.clone(),
+                        note_tracks: note_tracks.clone(),
                     });
                 }
                 EditCommand::SetPatternStep {
@@ -261,6 +273,37 @@ impl ProjectEditor {
                         .pattern
                         .set(track, *step, *velocity)?;
                 }
+                EditCommand::SetPatternNotes {
+                    pattern_id,
+                    track_id,
+                    notes,
+                } => {
+                    track_index(&candidate, *track_id)?;
+                    if notes.len() > MAX_NOTES_PER_TRACK {
+                        return Err("A pattern track may contain at most 1024 notes".into());
+                    }
+                    let note_tracks = match pattern_id {
+                        Some(id) => {
+                            let index = pattern_index(&candidate, *id)?;
+                            &mut candidate.patterns[index].note_tracks
+                        }
+                        None => &mut candidate.note_tracks,
+                    };
+                    let existing = note_tracks
+                        .iter()
+                        .position(|track| track.track_id == *track_id);
+                    match (existing, notes.is_empty()) {
+                        (Some(index), true) => {
+                            note_tracks.remove(index);
+                        }
+                        (Some(index), false) => note_tracks[index].notes.clone_from(notes),
+                        (None, false) => note_tracks.push(NoteTrack {
+                            track_id: *track_id,
+                            notes: notes.clone(),
+                        }),
+                        (None, true) => {}
+                    }
+                }
                 EditCommand::RenamePattern { pattern_id, name } => {
                     let index = pattern_index(&candidate, *pattern_id)?;
                     candidate.patterns[index].name.clone_from(name);
@@ -271,7 +314,11 @@ impl ProjectEditor {
                 }
                 EditCommand::RemovePatternAndKeepBars { pattern_id } => {
                     let index = pattern_index(&candidate, *pattern_id)?;
-                    let pattern = candidate.patterns.remove(index).pattern;
+                    let NamedPattern {
+                        pattern,
+                        note_tracks,
+                        ..
+                    } = candidate.patterns.remove(index);
                     let mut detached = false;
                     let sources = candidate.pattern_timeline.iter_mut().flat_map(|timeline| {
                         timeline.clips.iter_mut().map(|clip| &mut clip.source)
@@ -279,6 +326,9 @@ impl ProjectEditor {
                     for bar in candidate.arrangement.iter_mut().chain(sources) {
                         if matches!(bar, ArrangementBar::Pattern { pattern_id: id } if id == pattern_id)
                         {
+                            if !note_tracks.is_empty() {
+                                return Err("Remove or replace the linked bars or clips before deleting a pattern with notes".into());
+                            }
                             *bar = ArrangementBar::Variation {
                                 pattern: pattern.clone(),
                             };
@@ -442,6 +492,7 @@ mod tests {
                 id: 42,
                 name: "Verse".into(),
                 pattern: Pattern::default(),
+                note_tracks: Vec::new(),
             }],
             arrangement: vec![ArrangementBar::Pattern { pattern_id: 42 }; 32_768],
             ..Project::default()
