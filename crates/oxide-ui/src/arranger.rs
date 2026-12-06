@@ -64,6 +64,7 @@ impl Workspace {
             });
         self.pattern_open = pattern_open;
         self.playlist_open = playlist_open;
+        self.show_piano_roll(ctx, bounds);
         let pattern_layer = egui::LayerId::new(egui::Order::Middle, pattern_id);
         if let Some(path) = ctx
             .input(|i| {
@@ -98,6 +99,14 @@ impl Workspace {
                         .move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::new(id)));
                     self.select_play_target(playlist);
                 }
+            }
+            if ui.button("Piano Roll").clicked() {
+                self.piano_roll.open = true;
+                self.select_play_target(false);
+                ui.ctx().move_to_top(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new(piano_roll::WINDOW_ID),
+                ));
             }
         });
     }

@@ -187,7 +187,8 @@ for bar definitions and v1/v2 compatibility. Use the Rhythm panel or
 `project-edit` to create, edit and reuse named patterns in arrangement bars. Live
 arrangement playback and WAV export both use the referenced patterns.
 
-`set_pattern_notes` stores a track's MIDI notes in the main or a named pattern.
+Use [Piano Roll](docs/interface.md#piano-roll) to draw and edit MIDI notes in
+the desktop app. `set_pattern_notes` edits the same notes from the CLI.
 Playback and WAV export pitch the assigned track sample for each note. MIDI
 pitch 60 plays the original pitch. At note-off, the voice fades over 5 ms
 or stops sooner if it reaches the end of the sample.

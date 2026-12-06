@@ -113,6 +113,23 @@ Keyboard: Space plays/pauses when no text control is editing; Ctrl+S saves,
 Ctrl+Z undoes, Ctrl+Shift+Z redoes, and Ctrl+Q closes. These use Command on macOS.
 Smaller windows scroll the workspace; the minimum size is 1040×740.
 
+## Piano Roll
+
+Select a pattern in the Rack and open **Piano Roll** above the workspace.
+Pick a channel from the menu in the Piano Roll. Its grid covers one bar and
+shows 25 pitches at a time. Use the octave buttons to reach other pitches.
+MIDI pitch 60 is C4 and plays the assigned sample at its original pitch.
+
+Click an empty cell to add a note or drag across cells to draw a longer note.
+Drag a note body to change its time and pitch. Drag its right edge to resize
+it. **Snap** sets the time increment for these gestures. Right-click a note
+to remove it, or select it and press Delete. The **Velocity** slider sets the
+selected note's velocity and the velocity for new notes.
+
+Each completed edit is one undo action. Escape cancels a drag. Notes are
+shared by every instance of their pattern and included in playback and WAV
+export. If a note edit stops playback, press Play to hear the update.
+
 ## Playlist
 
 **Pattern** and **Playlist** are separate windows on the same screen. Drag
@@ -152,9 +169,8 @@ duplicate it into a free spot immediately after its end or remove it.
 Editing a linked pattern in the Rack updates every instance of that pattern.
 Each clip edit is a single undo action.
 
-Patterns with notes entered through `project-edit` play those notes using
-the assigned samples in both the Pattern transport and the Playlist. Pitch 60
-uses the original sample pitch. Seeking starts from notes at or after the
+Pattern notes use the assigned samples in both the Pattern transport and the
+Playlist. Seeking starts from notes at or after the
 destination, and a selected loop range cuts active notes at its boundary.
 Notes fade over 5 ms at their scheduled end if the sample is still playing.
 

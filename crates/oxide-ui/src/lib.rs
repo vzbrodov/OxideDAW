@@ -2,6 +2,7 @@
 mod arranger;
 mod clip_preview;
 mod instrument;
+mod piano_roll;
 mod playlist;
 mod recovery;
 mod session;
@@ -79,6 +80,7 @@ struct Workspace {
     pattern_open: bool,
     playlist_open: bool,
     playlist: playlist::PlaylistView,
+    piano_roll: piano_roll::PianoRoll,
     selected_bar: usize,
     playback_bars: Vec<PlaybackBar>,
     playback_notes: NoteSequence,
@@ -136,6 +138,7 @@ impl Workspace {
             pattern_open: true,
             playlist_open: true,
             playlist: playlist::PlaylistView::default(),
+            piano_roll: piano_roll::PianoRoll::default(),
             selected_bar: 0,
             playback_bars: Vec::new(),
             playback_notes: NoteSequence::default(),
@@ -629,7 +632,9 @@ impl Workspace {
         if redo && self.session.editor.redo() {
             self.changed();
         }
-        if !ctx.wants_keyboard_input()
+        let piano_roll_focused = self.piano_roll.open
+            && ctx.memory(|memory| memory.has_focus(egui::Id::new(piano_roll::GRID_ID)));
+        if (!ctx.wants_keyboard_input() || piano_roll_focused)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
         {
             self.toggle_play();
