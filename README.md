@@ -189,7 +189,8 @@ arrangement playback and WAV export both use the referenced patterns.
 
 `set_pattern_notes` stores a track's MIDI notes in the main or a named pattern.
 Playback and WAV export pitch the assigned track sample for each note. MIDI
-pitch 60 plays the original pitch, and the note duration limits each voice.
+pitch 60 plays the original pitch. At note-off, the voice fades over 5 ms
+or stops sooner if it reaches the end of the sample.
 See [the note fields and limits](docs/project-format.md) for the command format.
 
 **OxideDAW** is an independent, general-purpose, cross-platform Digital Audio Workstation built for musicians, producers, sound designers, and composers on Windows and Linux. 

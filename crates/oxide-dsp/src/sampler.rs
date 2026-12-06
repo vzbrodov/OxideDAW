@@ -7,6 +7,13 @@ pub struct SamplerVoice {
     gain: f32,
     active: bool,
     rate_ratio: f64,
+    release: Option<Release>,
+}
+
+#[derive(Clone, Copy)]
+struct Release {
+    frames: u32,
+    remaining: u32,
 }
 
 impl SamplerVoice {
@@ -19,10 +26,23 @@ impl SamplerVoice {
         self.gain = velocity.min(127) as f32 / 127.0;
         self.rate_ratio = rate_ratio;
         self.active = velocity != 0 && rate_ratio.is_finite() && rate_ratio > 0.0;
+        self.release = None;
     }
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Fade linearly over the supplied number of output frames, or cut at zero.
+    pub fn release(&mut self, frames: u32) {
+        if frames == 0 {
+            self.active = false;
+        } else if self.active && self.release.is_none() {
+            self.release = Some(Release {
+                frames,
+                remaining: frames,
+            });
+        }
     }
 
     /// Linear interpolation; samples and output rate must be validated up front.
@@ -31,9 +51,13 @@ impl SamplerVoice {
         if !self.active {
             return [0.0; 2];
         }
-        let output = sample
-            .frame_at(self.position)
-            .map(|value| value * self.gain);
+        let mut gain = self.gain;
+        if let Some(release) = &mut self.release {
+            gain *= release.remaining as f32 / release.frames as f32;
+            release.remaining -= 1;
+            self.active = release.remaining != 0;
+        }
+        let output = sample.frame_at(self.position).map(|value| value * gain);
         self.position += sample.sample_rate as f64 / output_rate as f64 * self.rate_ratio;
         if self.position >= (sample.samples.len() / sample.channels) as f64 {
             self.active = false;

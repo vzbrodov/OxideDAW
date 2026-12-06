@@ -165,6 +165,9 @@ fn export_mixes_pitched_notes_at_fractional_steps_in_playlist_clips() {
     for (frame, value) in expected[25..].iter_mut().zip([1, 2, 3, 4]) {
         frame.fill(value as f32 / 32.0);
     }
+    for (frame, (value, remaining)) in expected[29..].iter_mut().zip([(5, 40), (6, 39), (7, 38)]) {
+        frame.fill((value as f32 / 32.0) * (remaining as f32 / 40.0));
+    }
     assert_eq!(export("main.wav"), expected.as_flattened());
 
     let arranged = fixture.edit(concat!(

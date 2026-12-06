@@ -35,7 +35,8 @@ Notes may overlap and must have positive duration. The last note may end at
 tick 3840, the end of a 4/4 bar. Playback and WAV export use the assigned track
 sample for notes and steps. Pitch 60 plays the sample at its original pitch.
 Each note starts the sample from the beginning at the pitch and velocity
-specified, then stops at the note end or sample end, whichever comes first.
+specified. At the note end, the voice fades linearly over 5 ms, rounded up
+to a whole output frame. The voice ends sooner if the sample runs out.
 Steps and notes share the eight voices on each track. A new trigger replaces
 the next voice in rotation. Pattern bars and Playlist clips play the notes of
 their source pattern at the instance's position.
@@ -100,7 +101,7 @@ that contains audio. Clips can extend through bar 4096 and share a 128 MiB decod
 audio budget. Clip lanes organize the timeline and feed the same master output.
 
 `project-export` mixes the pattern arrangement and audio clips, then drains remaining
-sample tails. The CLI accepts `--format pcm16` (default), `--format pcm24`,
+sample tails and note releases. The CLI accepts `--format pcm16` (default), `--format pcm24`,
 and `--format float32` after the output path. All three write stereo RIFF WAVE.
 Float WAV uses the IEEE float format tag and a `fact` chunk whose sample
 count is the number of frames per channel.
@@ -112,8 +113,9 @@ at the audio device's sample rate. Voice tails can overlap the wrap into
 the first bar. In this mode, `seek` counts steps across bars starting at zero.
 Seeking cuts existing pattern tails, resumes any audio clip spanning the target,
 and preserves play/pause. Notes whose starts precede the destination stay silent
-until their next trigger. Pausing freezes active voices. Tempo changes retime
-note ends while preserving sample pitch. Restart Playlist playback to change
+until their next trigger. Pausing freezes active voices, including releases.
+Tempo changes retime pending note ends. A release in progress keeps its
+remaining length in output frames. Restart Playlist playback to change
 tempo when audio clips or a selected loop range are active.
 
 ## Editing

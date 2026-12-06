@@ -5,6 +5,7 @@ use oxide_core::sequencer::{LoopRange, Pattern, PlaybackBar, SequenceEvent, Tran
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
 pub const VOICES_PER_TRACK: usize = 8;
+const NOTE_RELEASE_MS: u32 = 5;
 
 struct Track {
     sample: AudioSample,
@@ -25,9 +26,11 @@ struct Gate {
 }
 
 impl Voice {
-    fn expire(&mut self, frame: u64) {
+    fn begin_release_if_due(&mut self, frame: u64, sample_rate: u32) {
         if self.gate.is_some_and(|gate| frame >= gate.end_frame) {
-            *self = Self::default();
+            self.gate = None;
+            let frames = (u64::from(sample_rate) * u64::from(NOTE_RELEASE_MS)).div_ceil(1000);
+            self.sampler.release(frames as u32);
         }
     }
 }
@@ -49,7 +52,7 @@ impl Track {
     fn mix(&mut self, rate: u32, frame: u64) -> [f32; 2] {
         let mut sum = [0.0; 2];
         for voice in &mut self.voices {
-            voice.expire(frame);
+            voice.begin_release_if_due(frame, rate);
             let frame = voice.sampler.next_frame(&self.sample, rate);
             sum[0] += frame[0];
             sum[1] += frame[1];
@@ -297,7 +300,7 @@ impl PatternRenderer {
             &mut output[cursor..],
         );
         for voice in tracks.iter_mut().flat_map(|track| &mut track.voices) {
-            voice.expire(self.transport.position());
+            voice.begin_release_if_due(self.transport.position(), rate);
         }
     }
 
@@ -357,6 +360,7 @@ fn mix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxide_core::{notes::Note, project::NoteTrack, Project};
 
     fn samples(values: &[f32], channels: usize) -> [AudioSample; TRACKS] {
         std::array::from_fn(|_| AudioSample {
@@ -370,6 +374,31 @@ mod tests {
         let mut renderer =
             PatternRenderer::new(samples(values, 1), pattern, 8, 120.0, 1.0).unwrap();
         renderer.play();
+        renderer
+    }
+
+    fn note_renderer(start_tick: u64, duration_ticks: u64, rate: u32) -> PatternRenderer {
+        let project = Project {
+            note_tracks: vec![NoteTrack {
+                track_id: 1,
+                notes: vec![Note {
+                    pitch: 60,
+                    velocity: 127,
+                    start_tick,
+                    duration_ticks,
+                }],
+            }],
+            ..Project::default()
+        };
+        let mut renderer = PatternRenderer::new(
+            samples(&[0.25; 64], 1),
+            project.pattern.clone(),
+            rate,
+            120.0,
+            1.0,
+        )
+        .unwrap();
+        renderer.set_notes(project.pattern_notes(None).unwrap());
         renderer
     }
 
@@ -434,27 +463,7 @@ mod tests {
 
     #[test]
     fn note_gates_follow_tempo_and_transport_across_blocks() {
-        let project = oxide_core::Project {
-            note_tracks: vec![oxide_core::project::NoteTrack {
-                track_id: 1,
-                notes: vec![oxide_core::notes::Note {
-                    pitch: 60,
-                    velocity: 127,
-                    start_tick: 4,
-                    duration_ticks: 480,
-                }],
-            }],
-            ..oxide_core::Project::default()
-        };
-        let mut renderer = PatternRenderer::new(
-            samples(&[0.25; 64], 1),
-            project.pattern.clone(),
-            480,
-            120.0,
-            1.0,
-        )
-        .unwrap();
-        renderer.set_notes(project.pattern_notes(None).unwrap());
+        let mut renderer = note_renderer(4, 480, 480);
         renderer.play();
         let mut frame = [[0.0; 2]; 1];
         renderer.render(&mut frame);
@@ -466,10 +475,19 @@ mod tests {
         assert_eq!(frame, [[0.0; 2]]);
         renderer.set_bpm(60.0).unwrap();
         renderer.play();
-        let mut output = [[0.0; 2]; 239];
-        renderer.render(&mut output);
+        let mut output = [[0.0; 2]; 242];
+        renderer.render(&mut output[..239]);
         assert_eq!(&output[..238], &[[0.25; 2]; 238]);
-        assert_eq!(output[238], [0.0; 2]);
+        assert_eq!(output[238], [0.25; 2]);
+        renderer.pause();
+        renderer.render(&mut frame);
+        assert_eq!(frame, [[0.0; 2]]);
+        renderer.play();
+        renderer.render(&mut output[239..]);
+        assert_eq!(
+            &output[239..],
+            &[[0.25 * (2.0 / 3.0); 2], [0.25 / 3.0; 2], [0.0; 2]]
+        );
         renderer.seek_step(1).unwrap();
         renderer.render(&mut frame);
         assert_eq!(frame, [[0.0; 2]]);
@@ -484,6 +502,39 @@ mod tests {
             .unwrap();
         renderer.render(&mut output[..62]);
         assert_eq!(&output[59..62], &[[0.25; 2], [0.0; 2], [0.25; 2]]);
+    }
+
+    #[test]
+    fn note_release_drains_after_the_last_sequence_frame() {
+        let create = || {
+            let mut renderer = note_renderer(3836, 4, 800);
+            renderer.set_looping(false);
+            renderer.play();
+            renderer
+        };
+        let mut whole = create();
+        let mut expected = [[0.0; 2]; 1606];
+        whole.render(&mut expected);
+        assert_eq!(
+            &expected[1598..1606],
+            &[
+                [0.25; 2],
+                [0.25; 2],
+                [0.25; 2],
+                [0.1875; 2],
+                [0.125; 2],
+                [0.0625; 2],
+                [0.0; 2],
+                [0.0; 2],
+            ]
+        );
+
+        let mut split = create();
+        let mut actual = [[0.0; 2]; 1606];
+        split.render(&mut actual[..1600]);
+        assert_eq!(split.render_tail(&mut actual[1600..1601]), 1);
+        assert_eq!(split.render_tail(&mut actual[1601..]), 3);
+        assert_eq!(actual, expected);
     }
 
     #[test]
