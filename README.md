@@ -87,6 +87,8 @@ Ctrl+Shift+Z redoes. The native interface uses eframe/egui with OpenGL on Linux
 X11 or Wayland; CLI playback can still be built without the `gui` feature.
 **Pattern** and **Playlist** open as movable, resizable windows in the same workspace.
 Use their buttons above the workspace to bring an editor forward and select it for playback.
+Open **Mixer** for the four Rack channels' gain, pan, mute, solo and peak meters.
+These settings apply during playback and WAV export.
 Start with eight audio lanes and use **+ Lane** to add more.
 Drag a WAV, FLAC or MP3 from the library or file manager onto the grid.
 Clips start at their original length and play together where they overlap.
@@ -163,6 +165,7 @@ command or JSON array per line. An array applies atomically and undoes as one ac
 {"command":"set_step","track_id":1,"step":0,"velocity":100}
 [{"command":"set_bpm","bpm":128},{"command":"set_master_volume","volume":0.4}]
 {"command":"set_sample","track_id":2,"sample":"samples/snare.wav"}
+{"command":"set_track_mix","track_id":2,"mix":{"gain_db":-3,"pan":0.25}}
 {"command":"set_arrangement","bars":[{"type":"main"},{"type":"main"}]}
 {"command":"insert_bar","index":1,"bar":{"type":"rest"}}
 undo

@@ -71,6 +71,63 @@ impl Fixture {
 }
 
 #[test]
+fn rack_mixer_migrates_edits_and_reaches_wav_export() {
+    let fixture = Fixture::new();
+    fixture.wave_samples(2, &[16384, 8192]);
+    let path = fixture.0.join("beat.oxide.json");
+    let mut project = Project {
+        sample_rate: 8000,
+        master_volume: 1.0,
+        ..Project::default()
+    };
+    project.tracks[0].id = 17;
+    project.tracks[0].sample = Some(PathBuf::from("sample.wav"));
+    project.tracks[1].sample = Some(PathBuf::from("sample.wav"));
+    project.pattern.set(0, 0, 127).unwrap();
+    project.pattern.set(1, 0, 127).unwrap();
+    let mut legacy = serde_json::to_value(&project).unwrap();
+    legacy["format_version"] = 7.into();
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(Project::load(&path).unwrap(), project);
+    let batch = r#"[{"command":"set_track_mix","track_id":17,"mix":{"gain_db":-6.0,"pan":1.0,"solo":true}},{"command":"set_track_mix","track_id":2,"mix":{"muted":true}}]"#;
+    let undone = fixture.edit(&format!("{batch}\nundo\nsave\nquit\n"));
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(Project::load(&path).unwrap(), project);
+    let saved = fixture.edit(&format!("{batch}\nundo\nredo\nsave\nquit\n"));
+    assert!(saved.status.success(), "{saved:?}");
+    let mixed = Project::load(&path).unwrap();
+    assert_eq!(mixed.tracks[0].mix.pan, 1.0);
+    assert_eq!(mixed.tracks[0].mix.gain_db, -6.0);
+    assert!(mixed.tracks[0].mix.solo && mixed.tracks[1].mix.muted);
+    let mut mislabeled = serde_json::to_value(&mixed).unwrap();
+    mislabeled["format_version"] = 7.into();
+    assert!(Project::from_json(&mislabeled.to_string()).is_err());
+    let invalid = fixture.edit(concat!(
+        "[{\"command\":\"set_bpm\",\"bpm\":120},",
+        "{\"command\":\"set_track_mix\",\"track_id\":17,\"mix\":{\"pan\":1.5}}]\n",
+        "save\nquit\n"
+    ));
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Track pan"));
+    assert_eq!(Project::load(&path).unwrap(), mixed);
+
+    let wav = fixture.run(&[
+        "project-export",
+        "beat.oxide.json",
+        "mix.wav",
+        "--format",
+        "float32",
+    ]);
+    assert!(wav.status.success(), "{wav:?}");
+    let wav = fs::read(fixture.0.join("mix.wav")).unwrap();
+    let data = wav.windows(4).position(|chunk| chunk == b"data").unwrap() + 8;
+    let left = f32::from_le_bytes(wav[data..data + 4].try_into().unwrap());
+    let right = f32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap());
+    assert_eq!(left, 0.0);
+    assert!((right - 0.25 * 10.0_f32.powf(-6.0 / 20.0)).abs() < 1e-6);
+}
+
+#[test]
 fn pattern_notes_migrate_edit_and_reopen_through_cli() {
     let fixture = Fixture::new();
     let path = fixture.0.join("beat.oxide.json");

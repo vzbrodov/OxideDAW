@@ -3,6 +3,7 @@ mod controls;
 mod editor;
 mod project_pack;
 use oxide_audio::export::{export_playlist_as, WavEncoding};
+use oxide_audio::pattern::MixerGains;
 use oxide_audio::playback::{output_devices, Playback, PlaylistStart};
 use oxide_audio::playlist::PlaylistAudio;
 use oxide_core::{
@@ -223,6 +224,7 @@ fn run() -> Result<()> {
             } else {
                 project.pattern_notes(None)?
             };
+            let mixer = MixerGains::new(project.track_mix())?;
             let playback = Playback::start_playlist(
                 samples,
                 project.pattern,
@@ -232,6 +234,7 @@ fn run() -> Result<()> {
                     notes,
                     step: 0,
                     loop_range: None,
+                    mixer,
                 },
                 project.bpm,
                 device,

@@ -76,7 +76,16 @@ Drag either knob vertically or use arrow keys when focused. Preview stops
 pattern playback; Stop ends preview too. Source path, Load, Unassign and
 Audition operate on the selected channel.
 
-**Master.** The sole project output control: a logarithmic fader with a
+**Mixer.** Open **Mixer** above the workspace to balance the four Rack
+channels while a pattern or Playlist plays. Each row shows the channel's
+peak after its gain, pan, mute and solo controls. Drag Gain or Pan to hear
+the change, or click its value to enter a number. A drag commits once on
+release. **Solo** isolates one or more Rack channels. **Mute** also works
+on a soloed channel. Playlist audio clips feed the master using their own
+clip gains. Mixer edits support undo, save with the project and apply to WAV
+export.
+
+**Master.** A logarithmic fader with a
 −60..0 dB scale and separate left/right meters. Peak values come from the audio
 callback, accumulate across callback chunks and decay visually. The 0 dB
 button sets unity gain.

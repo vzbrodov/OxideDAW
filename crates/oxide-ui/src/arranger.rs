@@ -65,6 +65,7 @@ impl Workspace {
         self.pattern_open = pattern_open;
         self.playlist_open = playlist_open;
         self.show_piano_roll(ctx, bounds);
+        self.show_mixer(ctx, bounds);
         let pattern_layer = egui::LayerId::new(egui::Order::Middle, pattern_id);
         if let Some(path) = ctx
             .input(|i| {
@@ -106,6 +107,17 @@ impl Workspace {
                 ui.ctx().move_to_top(egui::LayerId::new(
                     egui::Order::Middle,
                     egui::Id::new(piano_roll::WINDOW_ID),
+                ));
+            }
+            if ui
+                .button("Mixer")
+                .on_hover_text("Mix the Rack channels")
+                .clicked()
+            {
+                self.mixer.open = true;
+                ui.ctx().move_to_top(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new(mixer::WINDOW_ID),
                 ));
             }
         });

@@ -13,7 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
+pub const MIN_TRACK_GAIN_DB: f32 = -60.0;
+pub const MAX_TRACK_GAIN_DB: f32 = 6.0;
 pub const MAX_NOTES_PER_TRACK: usize = 1024;
 const MAX_PROJECT_NOTES: usize = 4096;
 pub const MAX_NAMED_PATTERNS: usize = 256;
@@ -46,7 +48,7 @@ impl Write for ProjectJson {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
     /// Stable identity, independent of the display name. Zero is reserved.
@@ -55,6 +57,37 @@ pub struct Track {
     /// Relative to the project file's directory, or an absolute external path.
     /// None permits editing and saving a project before choosing a sample.
     pub sample: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "TrackMix::is_default")]
+    pub mix: TrackMix,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrackMix {
+    pub gain_db: f32,
+    pub pan: f32,
+    pub muted: bool,
+    pub solo: bool,
+}
+
+impl TrackMix {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(MIN_TRACK_GAIN_DB..=MAX_TRACK_GAIN_DB).contains(&self.gain_db) {
+            return Err("Track gain must be between -60 and +6 dB");
+        }
+        if !(-1.0..=1.0).contains(&self.pan) {
+            return Err("Track pan must be between -1 and 1");
+        }
+        Ok(())
+    }
+
+    pub fn audible(&self, any_solo: bool) -> bool {
+        !self.muted && (!any_solo || self.solo)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +233,7 @@ impl Default for Project {
                 id: index as u64 + 1,
                 name: format!("Track {}", index + 1),
                 sample: None,
+                mix: TrackMix::default(),
             }),
             pattern: Pattern::default(),
             note_tracks: Vec::new(),
@@ -213,6 +247,10 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn track_mix(&self) -> [TrackMix; TRACKS] {
+        std::array::from_fn(|index| self.tracks[index].mix)
+    }
+
     pub fn pattern_bar_count(&self) -> usize {
         self.pattern_timeline
             .as_ref()
@@ -241,6 +279,7 @@ impl Project {
             if track.name.trim().is_empty() {
                 return Err("Track name must not be empty");
             }
+            track.mix.validate()?;
             if let Some(path) = &track.sample {
                 if path.as_os_str().is_empty() || path.to_str().is_none() {
                     return Err("Sample paths must be nonempty UTF-8 paths");
@@ -480,14 +519,18 @@ impl Project {
         if matches!(project.format_version, 1..=5) && project.pattern_timeline.is_some() {
             return Err("Pattern clips require project format v6".into());
         }
-        if matches!(project.format_version, 1..=6) {
-            if !project.note_tracks.is_empty()
+        if matches!(project.format_version, 1..=6)
+            && (!project.note_tracks.is_empty()
                 || project
                     .patterns
                     .iter()
-                    .any(|pattern| !pattern.note_tracks.is_empty())
-            {
-                return Err("Pattern notes require project format v7".into());
+                    .any(|pattern| !pattern.note_tracks.is_empty()))
+        {
+            return Err("Pattern notes require project format v7".into());
+        }
+        if matches!(project.format_version, 1..=7) {
+            if project.tracks.iter().any(|track| !track.mix.is_default()) {
+                return Err("Track mixer settings require project format v8".into());
             }
             project.format_version = FORMAT_VERSION;
         }
