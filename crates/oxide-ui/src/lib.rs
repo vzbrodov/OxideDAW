@@ -2,6 +2,7 @@
 mod arranger;
 mod clip_preview;
 mod instrument;
+mod mixer;
 mod piano_roll;
 mod playlist;
 mod recovery;
@@ -14,6 +15,7 @@ mod widgets;
 
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
 use oxide_audio::export::WavEncoding;
+use oxide_audio::pattern::MixerGains;
 use oxide_audio::playback::{Playback, PlaybackCommand, PlaylistStart};
 use oxide_audio::playlist::PlaylistAudio;
 use oxide_core::{
@@ -81,6 +83,7 @@ struct Workspace {
     playlist_open: bool,
     playlist: playlist::PlaylistView,
     piano_roll: piano_roll::PianoRoll,
+    mixer: mixer::MixerView,
     selected_bar: usize,
     playback_bars: Vec<PlaybackBar>,
     playback_notes: NoteSequence,
@@ -139,6 +142,7 @@ impl Workspace {
             playlist_open: true,
             playlist: playlist::PlaylistView::default(),
             piano_roll: piano_roll::PianoRoll::default(),
+            mixer: mixer::MixerView::default(),
             selected_bar: 0,
             playback_bars: Vec::new(),
             playback_notes: NoteSequence::default(),
@@ -293,6 +297,7 @@ impl Workspace {
             bpm: project.bpm,
             volume: project.master_volume,
         });
+        self.send_mixer();
     }
 
     fn edit(&mut self, commands: &[EditCommand]) -> bool {
@@ -407,6 +412,13 @@ impl Workspace {
                 return;
             }
         };
+        let mixer = match MixerGains::new(project.track_mix()) {
+            Ok(mixer) => mixer,
+            Err(error) => {
+                self.notice(error, true);
+                return;
+            }
+        };
         match Playback::start_playlist(
             samples,
             self.transport_pattern().clone(),
@@ -414,6 +426,7 @@ impl Workspace {
             PlaylistStart {
                 audio: playlist,
                 notes: notes.clone(),
+                mixer,
                 step: if self.arrangement_mode {
                     self.playlist.cursor_step
                 } else {

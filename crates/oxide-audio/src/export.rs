@@ -1,5 +1,5 @@
 //! Offline export through the same sequencer and mixer as live playback.
-use crate::pattern::PatternRenderer;
+use crate::pattern::{MixerGains, PatternRenderer};
 use crate::playlist::PlaylistAudio;
 use oxide_core::{
     notes::NoteSequence,
@@ -156,6 +156,10 @@ fn export(
     .map_err(io::Error::other)?;
     renderer.set_playlist(playlist);
     renderer.set_notes(notes);
+    renderer.set_mixer(
+        MixerGains::new(project.track_mix()).map_err(io::Error::other)?,
+        false,
+    );
     renderer.set_looping(false);
     let sequence_frames = renderer.sequence_end_frame(arrangement);
     if sequence_frames > max_frames {

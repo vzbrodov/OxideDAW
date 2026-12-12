@@ -2,7 +2,7 @@
 use crate::{
     notes::Note,
     project::{
-        AudioClip, NamedPattern, NoteTrack, PatternClip, PatternTimeline, ProjectResult,
+        AudioClip, NamedPattern, NoteTrack, PatternClip, PatternTimeline, ProjectResult, TrackMix,
         MAX_NOTES_PER_TRACK, MAX_PLAYLIST_BARS,
     },
     sequencer::{ArrangementBar, Pattern, STEPS},
@@ -26,6 +26,10 @@ pub enum EditCommand {
     },
     SetMasterVolume {
         volume: f32,
+    },
+    SetTrackMix {
+        track_id: u64,
+        mix: TrackMix,
     },
     SetSample {
         track_id: u64,
@@ -163,6 +167,10 @@ impl ProjectEditor {
                 }
                 EditCommand::SetBpm { bpm } => candidate.bpm = *bpm,
                 EditCommand::SetMasterVolume { volume } => candidate.master_volume = *volume,
+                EditCommand::SetTrackMix { track_id, mix } => {
+                    let track = track_index(&candidate, *track_id)?;
+                    candidate.tracks[track].mix = *mix;
+                }
                 EditCommand::SetSample { track_id, sample } => {
                     let track = track_index(&candidate, *track_id)?;
                     candidate.tracks[track].sample = sample.clone();

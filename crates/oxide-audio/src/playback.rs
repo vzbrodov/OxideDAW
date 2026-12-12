@@ -1,5 +1,5 @@
 //! Minimal playback with predecoded audio; callback performs no allocation or I/O.
-use crate::pattern::PatternRenderer;
+use crate::pattern::{MixerGains, PatternRenderer};
 use crate::playlist::PlaylistAudio;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use oxide_core::notes::NoteSequence;
@@ -22,6 +22,7 @@ pub struct PlaylistStart {
     pub notes: NoteSequence,
     pub step: usize,
     pub loop_range: Option<LoopRange>,
+    pub mixer: MixerGains,
 }
 
 /// Small, allocation-free messages applied in FIFO order at audio callback boundaries.
@@ -36,6 +37,7 @@ pub enum PlaybackCommand {
         step: usize,
     },
     SetBpm(f64),
+    SetMixer(MixerGains),
     SetState {
         pattern: Pattern,
         bpm: f64,
@@ -217,6 +219,7 @@ impl Playback {
                 let mut renderer = PatternRenderer::new(samples, pattern, rate, bpm, volume)?;
                 renderer.set_playlist(playlist.audio);
                 renderer.set_notes(playlist.notes);
+                renderer.set_mixer(playlist.mixer, false);
                 let (step, range) = fit_playlist_position(
                     playlist.step,
                     loop_range,
@@ -436,6 +439,7 @@ fn apply_commands(source: &mut Source, commands: &mut HeapCons<PlaybackCommand>)
                 PlaybackCommand::SetBpm(bpm) => {
                     let _ = renderer.set_bpm(bpm);
                 }
+                PlaybackCommand::SetMixer(mixer) => renderer.set_mixer(mixer, true),
                 PlaybackCommand::SetState {
                     pattern,
                     bpm,
@@ -670,6 +674,8 @@ mod tests {
         // A fractional number of frames per step forces rounding across loops.
         project.pattern.set(0, 0, 127).unwrap();
         project.pattern.set(0, 15, 127).unwrap();
+        project.tracks[0].mix.gain_db = -3.0;
+        project.tracks[0].mix.pan = 0.5;
         let samples = std::array::from_fn(|_| AudioSample {
             sample_rate: project.sample_rate,
             channels: 1,
@@ -684,6 +690,7 @@ mod tests {
         )
         .unwrap();
         renderer.set_notes(project.arrangement_notes().unwrap());
+        renderer.set_mixer(MixerGains::new(project.track_mix()).unwrap(), false);
         renderer.play();
         let mut source = Source::Pattern {
             renderer: Box::new(renderer),

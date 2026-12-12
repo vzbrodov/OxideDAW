@@ -1,11 +1,11 @@
-# Project format v7
+# Project format v8
 
 OxideDAW stores projects as UTF-8 JSON. The suggested
 extension is `.oxide.json`. Media is referenced separately and never embedded.
 
 | Field | Meaning |
 | --- | --- |
-| `format_version` | Required integer `7` for new documents. Loading v1–v6 upgrades the project in memory. An explicit save writes v7. |
+| `format_version` | Required integer `8` for new documents. Loading v1–v7 upgrades the project in memory. An explicit save writes v8. |
 | `name` | Nonempty project name. |
 | `bpm` | Finite tempo between 1 and 999. |
 | `sample_rate` | Positive target offline sample rate; must allow at least one frame per step. Live output follows the device's sample rate. |
@@ -14,6 +14,7 @@ extension is `.oxide.json`. Media is referenced separately and never embedded.
 | `tracks[].id` | Nonzero unique integer identity, retained across saves. |
 | `tracks[].name` | Nonempty display name. |
 | `tracks[].sample` | UTF-8 path, or `null` when unassigned. |
+| `tracks[].mix` | Optional Rack settings. `gain_db` ranges from −60 to +6 (default 0). `pan` ranges from −1 (left) to +1 (right), with 0 centered. `muted` and `solo` both default to false. |
 | `pattern.steps` | Exactly four arrays of sixteen integer velocities. `0` disables the step; `1..127` triggers a sample. |
 | `patterns` | Optional list of up to 256 named patterns. Each contains a unique nonzero integer `id`, a nonblank `name` of up to 128 UTF-8 bytes, and a `pattern` with the same grid as the main pattern. |
 | `note_tracks`, `patterns[].note_tracks` | Optional note lists for the main or named pattern. Each entry contains a unique `track_id` from `tracks` and a `notes` array of 1–1024 notes. The whole project supports up to 4096 notes. |
@@ -40,6 +41,13 @@ to a whole output frame. The voice ends sooner if the sample runs out.
 Steps and notes share the eight voices on each track. A new trigger replaces
 the next voice in rotation. Pattern bars and Playlist clips play the notes of
 their source pattern at the instance's position.
+
+The Rack mixer applies gain and stereo balance to a channel's steps and notes
+before the master. Balance attenuates one side and leaves the other at the
+chosen gain. When any channel is soloed, only soloed Rack channels contribute.
+Mute takes priority over solo. Playlist audio clips use their own gain and
+feed the master directly. Older documents load with unity gain, centered
+balance and both switches off.
 
 ## Media paths
 

@@ -1,16 +1,50 @@
 //! Four-track offline/realtime renderer with bounded polyphony and no render-time allocation.
 use crate::playlist::{ClipPlayer, PlaylistAudio};
 use oxide_core::notes::NoteSequence;
+use oxide_core::project::TrackMix;
 use oxide_core::sequencer::{LoopRange, Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
 pub const VOICES_PER_TRACK: usize = 8;
 const NOTE_RELEASE_MS: u32 = 5;
+const MIX_RAMP_MS: u32 = 5;
+
+/// Validated stereo gains for the four Rack channels, prepared off the audio thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MixerGains([[f32; 2]; TRACKS]);
+
+impl Default for MixerGains {
+    fn default() -> Self {
+        Self([[1.0; 2]; TRACKS])
+    }
+}
+
+impl MixerGains {
+    pub fn new(settings: [TrackMix; TRACKS]) -> Result<Self, &'static str> {
+        for setting in &settings {
+            setting.validate()?;
+        }
+        let any_solo = settings.iter().any(|setting| setting.solo);
+        Ok(Self(settings.map(|setting| {
+            if !setting.audible(any_solo) {
+                return [0.0; 2];
+            }
+            let gain = 10.0_f32.powf(setting.gain_db / 20.0);
+            [
+                gain * (1.0 - setting.pan.max(0.0)),
+                gain * (1.0 + setting.pan.min(0.0)),
+            ]
+        })))
+    }
+}
 
 struct Track {
     sample: AudioSample,
     voices: [Voice; VOICES_PER_TRACK],
     next_voice: usize,
+    gain: [f32; 2],
+    target_gain: [f32; 2],
+    ramp_left: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -57,7 +91,13 @@ impl Track {
             sum[0] += frame[0];
             sum[1] += frame[1];
         }
-        sum
+        if self.ramp_left != 0 {
+            for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
+                *gain += (target - *gain) / self.ramp_left as f32;
+            }
+            self.ramp_left -= 1;
+        }
+        [sum[0] * self.gain[0], sum[1] * self.gain[1]]
     }
 }
 
@@ -97,6 +137,9 @@ impl PatternRenderer {
                 sample,
                 voices: [Voice::default(); VOICES_PER_TRACK],
                 next_voice: 0,
+                gain: [1.0; 2],
+                target_gain: [1.0; 2],
+                ramp_left: 0,
             }),
             clips: ClipPlayer::default(),
             sample_rate,
@@ -112,6 +155,19 @@ impl PatternRenderer {
 
     pub(crate) fn set_notes(&mut self, notes: NoteSequence) {
         self.notes = notes;
+    }
+
+    pub(crate) fn set_mixer(&mut self, mixer: MixerGains, smooth: bool) {
+        let frames = (u64::from(self.sample_rate) * u64::from(MIX_RAMP_MS)).div_ceil(1000) as u32;
+        for (track, target) in self.tracks.iter_mut().zip(mixer.0) {
+            if !smooth {
+                track.gain = target;
+                track.ramp_left = 0;
+            } else if target != track.target_gain {
+                track.ramp_left = frames;
+            }
+            track.target_gain = target;
+        }
     }
 
     pub(crate) fn set_loop_range(
@@ -550,6 +606,47 @@ mod tests {
         renderer.render(&mut output);
         assert_eq!(output[0][0], 1.0);
         assert!((output[0][1] - (-0.5 * 4.0 * 64.0 / 127.0 * 0.75)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixer_ramps_existing_voices_and_measures_the_mixed_signal() {
+        let mut pattern = Pattern::default();
+        pattern.set(0, 0, 127).unwrap();
+        pattern.set(1, 0, 127).unwrap();
+        let mut loaded = samples(&[0.25; 32], 1);
+        for sample in &mut loaded {
+            sample.sample_rate = 1000;
+        }
+        let mut renderer = PatternRenderer::new(loaded, pattern, 1000, 120.0, 1.0).unwrap();
+        renderer.play();
+        let mut output = [[0.0; 2]; 1];
+        renderer.render(&mut output);
+        assert_eq!(output, [[0.5; 2]]);
+
+        let mut settings = [TrackMix::default(); TRACKS];
+        settings[1].solo = true;
+        settings[1].pan = -1.0;
+        let mixer = MixerGains::new(settings).unwrap();
+        renderer.set_mixer(mixer, true);
+        renderer.render(&mut output);
+        assert!((output[0][0] - 0.45).abs() < 1e-6);
+        assert!((output[0][1] - 0.40).abs() < 1e-6);
+        renderer.set_mixer(mixer, true);
+        renderer.render(&mut [[0.0; 2]; 4]);
+        renderer.render(&mut output);
+        assert_eq!(output, [[0.25, 0.0]]);
+        assert_eq!(renderer.peaks(), [0.0, 0.25, 0.0, 0.0, 0.25, 0.0]);
+
+        settings[1].muted = true;
+        renderer.set_mixer(MixerGains::new(settings).unwrap(), true);
+        renderer.render(&mut [[0.0; 2]; 5]);
+        renderer.render(&mut output);
+        assert_eq!(output, [[0.0; 2]]);
+        settings[1].solo = false;
+        renderer.set_mixer(MixerGains::new(settings).unwrap(), true);
+        renderer.render(&mut [[0.0; 2]; 5]);
+        renderer.render(&mut output);
+        assert_eq!(output, [[0.25; 2]]);
     }
 
     #[test]
