@@ -156,6 +156,9 @@ fn export(
     .map_err(io::Error::other)?;
     renderer.set_playlist(playlist);
     renderer.set_notes(notes);
+    renderer
+        .set_note_releases(project.note_releases_ms())
+        .map_err(io::Error::other)?;
     renderer.set_mixer(
         MixerGains::new(project.track_mix()).map_err(io::Error::other)?,
         false,

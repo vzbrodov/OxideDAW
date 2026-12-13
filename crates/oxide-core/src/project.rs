@@ -13,7 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
+pub const DEFAULT_NOTE_RELEASE_MS: u32 = 5;
+pub const MAX_NOTE_RELEASE_MS: u32 = 10_000;
 pub const MIN_TRACK_GAIN_DB: f32 = -60.0;
 pub const MAX_TRACK_GAIN_DB: f32 = 6.0;
 pub const MAX_NOTES_PER_TRACK: usize = 1024;
@@ -59,6 +61,26 @@ pub struct Track {
     pub sample: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "TrackMix::is_default")]
     pub mix: TrackMix,
+    #[serde(
+        default = "default_note_release",
+        skip_serializing_if = "is_default_note_release"
+    )]
+    pub note_release_ms: u32,
+}
+
+fn default_note_release() -> u32 {
+    DEFAULT_NOTE_RELEASE_MS
+}
+
+fn is_default_note_release(release_ms: &u32) -> bool {
+    *release_ms == DEFAULT_NOTE_RELEASE_MS
+}
+
+pub fn validate_note_release(release_ms: u32) -> Result<(), &'static str> {
+    if release_ms > MAX_NOTE_RELEASE_MS {
+        return Err("Note release must be between 0 and 10000 ms");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -234,6 +256,7 @@ impl Default for Project {
                 name: format!("Track {}", index + 1),
                 sample: None,
                 mix: TrackMix::default(),
+                note_release_ms: DEFAULT_NOTE_RELEASE_MS,
             }),
             pattern: Pattern::default(),
             note_tracks: Vec::new(),
@@ -249,6 +272,10 @@ impl Default for Project {
 impl Project {
     pub fn track_mix(&self) -> [TrackMix; TRACKS] {
         std::array::from_fn(|index| self.tracks[index].mix)
+    }
+
+    pub fn note_releases_ms(&self) -> [u32; TRACKS] {
+        self.tracks.each_ref().map(|track| track.note_release_ms)
     }
 
     pub fn pattern_bar_count(&self) -> usize {
@@ -280,6 +307,7 @@ impl Project {
                 return Err("Track name must not be empty");
             }
             track.mix.validate()?;
+            validate_note_release(track.note_release_ms)?;
             if let Some(path) = &track.sample {
                 if path.as_os_str().is_empty() || path.to_str().is_none() {
                     return Err("Sample paths must be nonempty UTF-8 paths");
@@ -528,9 +556,18 @@ impl Project {
         {
             return Err("Pattern notes require project format v7".into());
         }
-        if matches!(project.format_version, 1..=7) {
-            if project.tracks.iter().any(|track| !track.mix.is_default()) {
-                return Err("Track mixer settings require project format v8".into());
+        if matches!(project.format_version, 1..=7)
+            && project.tracks.iter().any(|track| !track.mix.is_default())
+        {
+            return Err("Track mixer settings require project format v8".into());
+        }
+        if matches!(project.format_version, 1..=8) {
+            if project
+                .tracks
+                .iter()
+                .any(|track| !is_default_note_release(&track.note_release_ms))
+            {
+                return Err("Track note release requires project format v9".into());
             }
             project.format_version = FORMAT_VERSION;
         }

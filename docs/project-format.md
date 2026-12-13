@@ -1,11 +1,11 @@
-# Project format v8
+# Project format v9
 
 OxideDAW stores projects as UTF-8 JSON. The suggested
 extension is `.oxide.json`. Media is referenced separately and never embedded.
 
 | Field | Meaning |
 | --- | --- |
-| `format_version` | Required integer `8` for new documents. Loading v1–v7 upgrades the project in memory. An explicit save writes v8. |
+| `format_version` | Required integer `9` for new documents. Loading v1–v8 upgrades the project in memory. An explicit save writes v9. |
 | `name` | Nonempty project name. |
 | `bpm` | Finite tempo between 1 and 999. |
 | `sample_rate` | Positive target offline sample rate; must allow at least one frame per step. Live output follows the device's sample rate. |
@@ -15,6 +15,7 @@ extension is `.oxide.json`. Media is referenced separately and never embedded.
 | `tracks[].name` | Nonempty display name. |
 | `tracks[].sample` | UTF-8 path, or `null` when unassigned. |
 | `tracks[].mix` | Optional Rack settings. `gain_db` ranges from −60 to +6 (default 0). `pan` ranges from −1 (left) to +1 (right), with 0 centered. `muted` and `solo` both default to false. |
+| `tracks[].note_release_ms` | Optional integer from 0 to 10,000. Defaults to 5, including in older projects. |
 | `pattern.steps` | Exactly four arrays of sixteen integer velocities. `0` disables the step; `1..127` triggers a sample. |
 | `patterns` | Optional list of up to 256 named patterns. Each contains a unique nonzero integer `id`, a nonblank `name` of up to 128 UTF-8 bytes, and a `pattern` with the same grid as the main pattern. |
 | `note_tracks`, `patterns[].note_tracks` | Optional note lists for the main or named pattern. Each entry contains a unique `track_id` from `tracks` and a `notes` array of 1–1024 notes. The whole project supports up to 4096 notes. |
@@ -41,6 +42,12 @@ to a whole output frame. The voice ends sooner if the sample runs out.
 Steps and notes share the eight voices on each track. A new trigger replaces
 the next voice in rotation. Pattern bars and Playlist clips play the notes of
 their source pattern at the instance's position.
+
+At note-off, the sampler fades the pitched voice linearly over the channel's
+`note_release_ms`, rounded up to output frames. A value of 0 cuts the voice at
+note-off. The sample can finish earlier. Step hits still play to the end of
+their sample. The `set_note_release` edit takes a stable `track_id` and
+`release_ms` and participates in the normal undo and save workflow.
 
 The Rack mixer applies gain and stereo balance to a channel's steps and notes
 before the master. Balance attenuates one side and leaves the other at the

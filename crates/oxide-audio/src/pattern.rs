@@ -1,13 +1,16 @@
 //! Four-track offline/realtime renderer with bounded polyphony and no render-time allocation.
 use crate::playlist::{ClipPlayer, PlaylistAudio};
 use oxide_core::notes::NoteSequence;
-use oxide_core::project::TrackMix;
+use oxide_core::project::{validate_note_release, TrackMix, DEFAULT_NOTE_RELEASE_MS};
 use oxide_core::sequencer::{LoopRange, Pattern, PlaybackBar, SequenceEvent, Transport, TRACKS};
 use oxide_dsp::{sample::AudioSample, SamplerVoice};
 
 pub const VOICES_PER_TRACK: usize = 8;
-const NOTE_RELEASE_MS: u32 = 5;
 const MIX_RAMP_MS: u32 = 5;
+
+fn release_frames(sample_rate: u32, release_ms: u32) -> u64 {
+    (u64::from(sample_rate) * u64::from(release_ms)).div_ceil(1000)
+}
 
 /// Validated stereo gains for the four Rack channels, prepared off the audio thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +45,7 @@ struct Track {
     sample: AudioSample,
     voices: [Voice; VOICES_PER_TRACK],
     next_voice: usize,
+    release_frames: u64,
     gain: [f32; 2],
     target_gain: [f32; 2],
     ramp_left: u32,
@@ -60,11 +64,10 @@ struct Gate {
 }
 
 impl Voice {
-    fn begin_release_if_due(&mut self, frame: u64, sample_rate: u32) {
+    fn begin_release_if_due(&mut self, frame: u64, release_frames: u64) {
         if self.gate.is_some_and(|gate| frame >= gate.end_frame) {
             self.gate = None;
-            let frames = (u64::from(sample_rate) * u64::from(NOTE_RELEASE_MS)).div_ceil(1000);
-            self.sampler.release(frames as u32);
+            self.sampler.release(release_frames);
         }
     }
 }
@@ -86,7 +89,7 @@ impl Track {
     fn mix(&mut self, rate: u32, frame: u64) -> [f32; 2] {
         let mut sum = [0.0; 2];
         for voice in &mut self.voices {
-            voice.begin_release_if_due(frame, rate);
+            voice.begin_release_if_due(frame, self.release_frames);
             let frame = voice.sampler.next_frame(&self.sample, rate);
             sum[0] += frame[0];
             sum[1] += frame[1];
@@ -137,6 +140,7 @@ impl PatternRenderer {
                 sample,
                 voices: [Voice::default(); VOICES_PER_TRACK],
                 next_voice: 0,
+                release_frames: release_frames(sample_rate, DEFAULT_NOTE_RELEASE_MS),
                 gain: [1.0; 2],
                 target_gain: [1.0; 2],
                 ramp_left: 0,
@@ -155,6 +159,19 @@ impl PatternRenderer {
 
     pub(crate) fn set_notes(&mut self, notes: NoteSequence) {
         self.notes = notes;
+    }
+
+    pub(crate) fn set_note_releases(
+        &mut self,
+        releases_ms: [u32; TRACKS],
+    ) -> Result<(), &'static str> {
+        for release_ms in releases_ms {
+            validate_note_release(release_ms)?;
+        }
+        for (track, release_ms) in self.tracks.iter_mut().zip(releases_ms) {
+            track.release_frames = release_frames(self.sample_rate, release_ms);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_mixer(&mut self, mixer: MixerGains, smooth: bool) {
@@ -355,8 +372,10 @@ impl PatternRenderer {
             start + cursor as u64,
             &mut output[cursor..],
         );
-        for voice in tracks.iter_mut().flat_map(|track| &mut track.voices) {
-            voice.begin_release_if_due(self.transport.position(), rate);
+        for track in tracks {
+            for voice in &mut track.voices {
+                voice.begin_release_if_due(self.transport.position(), track.release_frames);
+            }
         }
     }
 

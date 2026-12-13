@@ -31,6 +31,10 @@ pub enum EditCommand {
         track_id: u64,
         mix: TrackMix,
     },
+    SetNoteRelease {
+        track_id: u64,
+        release_ms: u32,
+    },
     SetSample {
         track_id: u64,
         sample: Option<PathBuf>,
@@ -170,6 +174,13 @@ impl ProjectEditor {
                 EditCommand::SetTrackMix { track_id, mix } => {
                     let track = track_index(&candidate, *track_id)?;
                     candidate.tracks[track].mix = *mix;
+                }
+                EditCommand::SetNoteRelease {
+                    track_id,
+                    release_ms,
+                } => {
+                    let track = track_index(&candidate, *track_id)?;
+                    candidate.tracks[track].note_release_ms = *release_ms;
                 }
                 EditCommand::SetSample { track_id, sample } => {
                     let track = track_index(&candidate, *track_id)?;

@@ -12,8 +12,8 @@ pub struct SamplerVoice {
 
 #[derive(Clone, Copy)]
 struct Release {
-    frames: u32,
-    remaining: u32,
+    frames: u64,
+    remaining: u64,
 }
 
 impl SamplerVoice {
@@ -34,7 +34,7 @@ impl SamplerVoice {
     }
 
     /// Fade linearly over the supplied number of output frames, or cut at zero.
-    pub fn release(&mut self, frames: u32) {
+    pub fn release(&mut self, frames: u64) {
         if frames == 0 {
             self.active = false;
         } else if self.active && self.release.is_none() {

@@ -166,6 +166,7 @@ command or JSON array per line. An array applies atomically and undoes as one ac
 [{"command":"set_bpm","bpm":128},{"command":"set_master_volume","volume":0.4}]
 {"command":"set_sample","track_id":2,"sample":"samples/snare.wav"}
 {"command":"set_track_mix","track_id":2,"mix":{"gain_db":-3,"pan":0.25}}
+{"command":"set_note_release","track_id":2,"release_ms":80}
 {"command":"set_arrangement","bars":[{"type":"main"},{"type":"main"}]}
 {"command":"insert_bar","index":1,"bar":{"type":"rest"}}
 undo
@@ -174,6 +175,10 @@ show
 save
 quit
 ```
+
+`set_note_release` changes the linear fade after a pitched note ends on a Rack
+channel. Use 0 for an immediate cut or up to 10,000 ms for a longer fade. The
+default is 5 ms. Playback and WAV export use the saved setting.
 
 Track selectors are stable IDs shown by `project-info`; steps are zero-indexed
 (0..15), and velocity 0 disables a step. Sample references resolve against the

@@ -427,6 +427,7 @@ impl Workspace {
                 audio: playlist,
                 notes: notes.clone(),
                 mixer,
+                note_releases_ms: project.note_releases_ms(),
                 step: if self.arrangement_mode {
                     self.playlist.cursor_step
                 } else {

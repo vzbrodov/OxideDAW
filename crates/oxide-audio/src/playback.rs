@@ -3,6 +3,7 @@ use crate::pattern::{MixerGains, PatternRenderer};
 use crate::playlist::PlaylistAudio;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use oxide_core::notes::NoteSequence;
+use oxide_core::project::DEFAULT_NOTE_RELEASE_MS;
 use oxide_core::sequencer::{sequence_step_count, LoopRange, Pattern, PlaybackBar, TRACKS};
 use oxide_dsp::sample::AudioSample;
 use ringbuf::{
@@ -16,13 +17,26 @@ use std::sync::{
 
 const COMMAND_CAPACITY: usize = 64;
 
-#[derive(Default)]
 pub struct PlaylistStart {
     pub audio: PlaylistAudio,
     pub notes: NoteSequence,
     pub step: usize,
     pub loop_range: Option<LoopRange>,
     pub mixer: MixerGains,
+    pub note_releases_ms: [u32; TRACKS],
+}
+
+impl Default for PlaylistStart {
+    fn default() -> Self {
+        Self {
+            audio: PlaylistAudio::default(),
+            notes: NoteSequence::default(),
+            step: 0,
+            loop_range: None,
+            mixer: MixerGains::default(),
+            note_releases_ms: [DEFAULT_NOTE_RELEASE_MS; TRACKS],
+        }
+    }
 }
 
 /// Small, allocation-free messages applied in FIFO order at audio callback boundaries.
@@ -219,6 +233,7 @@ impl Playback {
                 let mut renderer = PatternRenderer::new(samples, pattern, rate, bpm, volume)?;
                 renderer.set_playlist(playlist.audio);
                 renderer.set_notes(playlist.notes);
+                renderer.set_note_releases(playlist.note_releases_ms)?;
                 renderer.set_mixer(playlist.mixer, false);
                 let (step, range) = fit_playlist_position(
                     playlist.step,
@@ -661,9 +676,9 @@ mod tests {
             master_volume: 1.0,
             arrangement: vec![ArrangementBar::Main {}, ArrangementBar::Rest {}],
             note_tracks: vec![NoteTrack {
-                track_id: 1,
+                track_id: 2,
                 notes: vec![Note {
-                    pitch: 72,
+                    pitch: 60,
                     velocity: 127,
                     start_tick: 3838,
                     duration_ticks: 2,
@@ -676,10 +691,11 @@ mod tests {
         project.pattern.set(0, 15, 127).unwrap();
         project.tracks[0].mix.gain_db = -3.0;
         project.tracks[0].mix.pan = 0.5;
-        let samples = std::array::from_fn(|_| AudioSample {
+        project.tracks[1].note_release_ms = 2;
+        let samples = std::array::from_fn(|track| AudioSample {
             sample_rate: project.sample_rate,
             channels: 1,
-            samples: vec![0.5],
+            samples: vec![0.5; if track == 1 { 32 } else { 1 }],
         });
         let mut renderer = PatternRenderer::new(
             samples.clone(),
@@ -690,6 +706,9 @@ mod tests {
         )
         .unwrap();
         renderer.set_notes(project.arrangement_notes().unwrap());
+        renderer
+            .set_note_releases(project.note_releases_ms())
+            .unwrap();
         renderer.set_mixer(MixerGains::new(project.track_mix()).unwrap(), false);
         renderer.play();
         let mut source = Source::Pattern {
@@ -708,11 +727,9 @@ mod tests {
         let expected: Vec<_> = (0..LOOPS)
             .flat_map(|i| {
                 let begin = (i * 32) as f64;
-                [
-                    frame_at(begin),
-                    frame_at(begin + 15.0),
-                    frame_at(begin + 3838.0 / 240.0),
-                ]
+                [frame_at(begin), frame_at(begin + 15.0)]
+                    .into_iter()
+                    .chain(frame_at(begin + 3838.0 / 240.0)..frame_at(begin + 16.0) + 16)
             })
             .collect();
         let hits: Vec<_> = live

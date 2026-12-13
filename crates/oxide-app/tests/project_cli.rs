@@ -71,6 +71,70 @@ impl Fixture {
 }
 
 #[test]
+fn note_release_migrates_and_changes_the_exported_tail() {
+    use oxide_core::{notes::Note, project::NoteTrack};
+
+    let fixture = Fixture::new();
+    fixture.wave_samples(1, &[16384; 4096]);
+    let path = fixture.0.join("beat.oxide.json");
+    let mut project = Project {
+        sample_rate: 8000,
+        bpm: 120.0,
+        master_volume: 1.0,
+        note_tracks: vec![NoteTrack {
+            track_id: 17,
+            notes: vec![Note {
+                pitch: 60,
+                velocity: 127,
+                start_tick: 3600,
+                duration_ticks: 240,
+            }],
+        }],
+        ..Project::default()
+    };
+    project.tracks[0].id = 17;
+    project.tracks[0].sample = Some(PathBuf::from("sample.wav"));
+    let mut legacy = serde_json::to_value(&project).unwrap();
+    legacy["format_version"] = 8.into();
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(Project::load(&path).unwrap().tracks[0].note_release_ms, 5);
+
+    for (release_ms, expected_frames) in [(12, 96), (0, 0)] {
+        let edit = fixture.edit(&format!(
+            "{{\"command\":\"set_note_release\",\"track_id\":17,\"release_ms\":{release_ms}}}\nundo\nredo\nsave\nquit\n"
+        ));
+        assert!(edit.status.success(), "{edit:?}");
+        let reopened = Project::load(&path).unwrap();
+        assert_eq!(reopened.format_version, 9);
+        assert_eq!(reopened.tracks[0].note_release_ms, release_ms);
+        assert_eq!(reopened.tracks[1].note_release_ms, 5);
+
+        let destination = format!("release-{release_ms}.wav");
+        let export = fixture.run(&["project-export", "beat.oxide.json", &destination]);
+        assert!(export.status.success(), "{export:?}");
+        let wav = fs::read(fixture.0.join(destination)).unwrap();
+        let frame = |index: usize| {
+            i16::from_le_bytes(wav[44 + index * 4..46 + index * 4].try_into().unwrap())
+        };
+        assert_eq!(wav.len(), 44 + (16_000 + expected_frames) * 4);
+        assert_eq!(frame(15_999), 16_384);
+        if expected_frames > 0 {
+            assert_eq!(frame(16_000), 16_384);
+            assert_eq!(frame(16_048), 8_192);
+        }
+    }
+
+    let invalid = fixture.edit(
+        "[{\"command\":\"set_bpm\",\"bpm\":90},{\"command\":\"set_note_release\",\"track_id\":17,\"release_ms\":10001}]\nsave\nquit\n",
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Note release"));
+    let saved = Project::load(&path).unwrap();
+    assert_eq!(saved.bpm, 120.0);
+    assert_eq!(saved.tracks[0].note_release_ms, 0);
+}
+
+#[test]
 fn rack_mixer_migrates_edits_and_reaches_wav_export() {
     let fixture = Fixture::new();
     fixture.wave_samples(2, &[16384, 8192]);

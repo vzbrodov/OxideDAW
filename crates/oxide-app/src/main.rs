@@ -225,6 +225,7 @@ fn run() -> Result<()> {
                 project.pattern_notes(None)?
             };
             let mixer = MixerGains::new(project.track_mix())?;
+            let note_releases_ms = project.note_releases_ms();
             let playback = Playback::start_playlist(
                 samples,
                 project.pattern,
@@ -235,6 +236,7 @@ fn run() -> Result<()> {
                     step: 0,
                     loop_range: None,
                     mixer,
+                    note_releases_ms,
                 },
                 project.bpm,
                 device,
